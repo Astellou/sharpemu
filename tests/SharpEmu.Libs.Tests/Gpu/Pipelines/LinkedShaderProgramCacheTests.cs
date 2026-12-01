@@ -89,43 +89,32 @@ public sealed class LinkedShaderProgramCacheTests
         Assert.Equal(3, guest.Host.Modules.Count);
     }
 
-    // A cache that defers linking links a new layout on a worker: the program is not ready, without a rejection, until
-    // the link is done, and then compiles as a synchronous link would.
+    // A cache that defers linking links a new layout on a worker, and a dispatch with no ready program to run meanwhile
+    // waits for that link instead of being skipped: the first resolution returns the program a synchronous link compiles.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void DeferredLinking_ReportsTheProgramPendingUntilItsLinkIsDone(bool strict)
+    public void DeferredLinking_WaitsForTheLinkInsteadOfSkippingTheDispatch(bool strict)
     {
         using var fatal = new FatalScope();
         var guest = CreateGuest();
         var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true };
         var source = guest.Source(CodeAddress, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(TableAddress, 16, 1, 0));
         var cursor = 0u;
-        Assert.False(programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strict, ref cursor, out _, out _, out var rejection));
+        Assert.True(programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strict, ref cursor, out _, out var stage,
+            out var rejection), rejection);
         Assert.Empty(rejection);
-        Assert.Empty(guest.Compiler.Requests);
-        var deadline = DateTime.UtcNow.AddSeconds(30);
-        bool ready;
-        ShaderStageResources stage;
-        do
-        {
-            cursor = 0;
-            ready = programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strict, ref cursor, out _, out stage, out rejection);
-            if (!ready) Thread.Sleep(1);
-        } while (!ready && rejection.Length == 0 && DateTime.UtcNow < deadline);
-        Assert.True(ready, rejection);
         Assert.Equal([0x3000ul], stage.CallArguments!);
         var request = Assert.Single(guest.Compiler.Requests);
         Assert.DoesNotContain(request.Program.Instructions, instruction => instruction.Opcode == "SSwappcB64");
     }
 
-    // The linked program's translation runs on a worker too, and the program stays pending until it is done.
+    // The linked program's translation runs on a worker too, and the resolution waits for it.
     [Fact]
-    public void DeferredLinking_TranslatesTheLinkedProgramOnAWorker()
+    public void DeferredLinking_TranslatesTheLinkedProgramOnAWorkerAndWaitsForIt()
     {
         using var fatal = new FatalScope();
         using var release = new ManualResetEventSlim();
-        var testThread = Environment.CurrentManagedThreadId;
         var translationThread = -1;
         var guest = CreateGuest(request =>
         {
@@ -135,34 +124,26 @@ public sealed class LinkedShaderProgramCacheTests
         });
         var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true };
         var source = guest.Source(CodeAddress, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(TableAddress, 16, 1, 0));
-        bool TryGet(out ShaderStageResources stage, out string rejection)
+        var resolverThread = -1;
+        var resolve = Task.Factory.StartNew(() =>
         {
+            Volatile.Write(ref resolverThread, Environment.CurrentManagedThreadId);
             var cursor = 0u;
-            return programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strictShaders: true, ref cursor, out _,
-                out stage, out rejection);
-        }
+            var ready = programs.TryGetProgram(source, PipelineTestGuest.ComputeOptions(32), strictShaders: true, ref cursor, out _,
+                out var stage, out var rejection);
+            return (ready, stage, rejection);
+        }, TaskCreationOptions.LongRunning);
 
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (Volatile.Read(ref translationThread) < 0 && DateTime.UtcNow < deadline)
-        {
-            Assert.False(TryGet(out _, out var waiting));
-            Assert.Empty(waiting);
             Thread.Sleep(1);
-        }
 
         Assert.NotEqual(-1, Volatile.Read(ref translationThread));
-        Assert.NotEqual(testThread, Volatile.Read(ref translationThread));
-        Assert.False(TryGet(out _, out var translating));
-        Assert.Empty(translating);
+        Assert.NotEqual(Volatile.Read(ref resolverThread), Volatile.Read(ref translationThread));
+        Assert.False(resolve.Wait(TimeSpan.FromMilliseconds(200)));
         release.Set();
-        bool ready;
-        ShaderStageResources stage;
-        string rejection;
-        do
-        {
-            ready = TryGet(out stage, out rejection);
-            if (!ready) Thread.Sleep(1);
-        } while (!ready && rejection.Length == 0 && DateTime.UtcNow < deadline);
+        Assert.True(resolve.Wait(TimeSpan.FromSeconds(30)));
+        var (ready, stage, rejection) = resolve.Result;
         Assert.True(ready, rejection);
         Assert.Equal([0x3000ul], stage.CallArguments!);
         Assert.Single(guest.Compiler.Requests);

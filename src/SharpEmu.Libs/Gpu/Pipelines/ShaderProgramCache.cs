@@ -223,8 +223,8 @@ internal sealed partial class ShaderProgramCache
 
     // Linking a program with a large hit-group table and planning it takes seconds (about 3 s for a table of 1,381
     // records), and a game that streams callees rebuilds its tables as it plays. With DeferLinking, TryGetProgram
-    // links a new layout on a worker and reports the program as not ready, so its dispatches are skipped as they are
-    // while its module compiles; each program links one layout at a time.
+    // links a new layout on a worker and reports the program as pending; a dispatch with a ready runtime-record fallback
+    // runs that program meanwhile, and one without waits for the link (WaitForPendingWork). Each program links one layout at a time.
     public bool DeferLinking { get; init; }
 
     // While the newest program of a runtime-record caller compiles and an older ready program serves its dispatches, a
@@ -321,7 +321,7 @@ internal sealed partial class ShaderProgramCache
 
     // A linked compute program's translation takes up to a second or two, and its module then compiles for minutes while
     // its dispatches are skipped. With DeferLinking the translation runs on a worker too, one at a time per program like
-    // its link, so the command stream does not stop for it.
+    // its link, so a ready runtime-record fallback serves meanwhile; a dispatch without one waits for it.
     private readonly Dictionary<ulong, PendingTranslation> _pendingTranslations = new();
 
     private sealed record DeferredTranslation(SpecializedResourceInfo Resources, BindingLayout Layout, ShaderCompileRequest Request,
@@ -514,44 +514,78 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
-    // False with no rejection while the program's link runs on a worker (DeferLinking).
+    // False with no rejection while the program waits for work it cannot wait for here (a pipeline its runtime-record
+    // fallback compiles).
     public bool TryGetProgram(ShaderSource source, StageCompileOptions options, bool strictShaders,
         ref uint pushDataCursor, out ShaderProgram program, out ShaderStageResources stage, out string rejection)
     {
         rejection = string.Empty;
-        try
+        while (true)
         {
-            program = GetOrCompileCore(source, options, ref pushDataCursor, out stage, DeferLinking);
-            return true;
-        }
-        catch (ShaderProgramPendingException)
-        {
-            program = default;
-            stage = default;
-            return false;
-        }
-        catch (ShaderProgramRejectedException exception)
-        {
-            if (strictShaders)
+            try
             {
-                if (_speculative)
+                program = GetOrCompileCore(source, options, ref pushDataCursor, out stage, DeferLinking);
+                return true;
+            }
+            catch (ShaderProgramPendingException pending)
+            {
+                if (_speculative && pending.Work is not null)
+                    throw new GpuCommands.SerialResolveRequiredException("speculative pending program");
+                if (WaitForPendingWork(pending))
+                    continue;
+                program = default;
+                stage = default;
+                return false;
+            }
+            catch (ShaderProgramRejectedException exception)
+            {
+                if (strictShaders)
                 {
-                    throw new GpuCommands.SerialResolveRequiredException("speculative strict rejection");
+                    if (_speculative)
+                    {
+                        throw new GpuCommands.SerialResolveRequiredException("speculative strict rejection");
+                    }
+
+                    throw SubmissionScheduler.Fatal(exception.Message);
                 }
 
-                throw SubmissionScheduler.Fatal(exception.Message);
+                program = default;
+                stage = default;
+                rejection = exception.Message;
+                return false;
             }
-
-            program = default;
-            stage = default;
-            rejection = exception.Message;
-            return false;
         }
     }
 
     private sealed class ShaderProgramRejectedException(string message) : Exception(message);
 
-    private sealed class ShaderProgramPendingException() : Exception("The linked program is still being prepared.");
+    // Work is the link or translation the program waits for, when one runs on a worker.
+    private sealed class ShaderProgramPendingException(Task? work = null) : Exception("The linked program is still being prepared.")
+    {
+        public Task? Work { get; } = work;
+    }
+
+    // A dispatch's link and translation take seconds of host work, and a dispatch skipped meanwhile leaves the memory it writes
+    // unwritten for every later read (an acceleration structure built once keeps holes for good). The command thread waits for
+    // that work instead and resolves the program again. A speculative resolve leaves the wait to the serial one.
+    private static bool WaitForPendingWork(ShaderProgramPendingException pending)
+    {
+        if (pending.Work is not { } work)
+            return false;
+        using (HostCompileStall.Shared.Begin())
+        {
+            try
+            {
+                work.Wait();
+            }
+            catch (AggregateException)
+            {
+                // A failed link or translation surfaces where the resolve takes its result.
+            }
+        }
+
+        return true;
+    }
 
     [ThreadStatic]
     private static ProgramSourceEntry? _lastEntry;
@@ -580,35 +614,46 @@ internal sealed partial class ShaderProgramCache
         ref uint pushDataCursor, out ShaderProgram program, out ShaderStageResources stage, out string rejection)
     {
         rejection = string.Empty;
-        try
+        while (true)
         {
-            program = CompleteProgram(entry, sourceWasCached: true, key: null, source, options, ref pushDataCursor, out stage,
-                DeferLinking, _speculative, out var refused);
-            return !refused;
-        }
-        catch (ShaderProgramPendingException)
-        {
-            program = default;
-            stage = default;
-            return false;
-        }
-        catch (ShaderProgramRejectedException exception)
-        {
-            if (strictShaders)
+            try
             {
-                if (_speculative)
+                program = CompleteProgram(entry, sourceWasCached: true, key: null, source, options, ref pushDataCursor, out stage,
+                    DeferLinking, _speculative, out var refused);
+                return !refused;
+            }
+            catch (ShaderProgramPendingException pending)
+            {
+                if (_speculative && pending.Work is not null)
                 {
                     program = RefuseProgram(out stage, out _);
                     return false;
                 }
 
-                throw SubmissionScheduler.Fatal(exception.Message);
+                if (WaitForPendingWork(pending))
+                    continue;
+                program = default;
+                stage = default;
+                return false;
             }
+            catch (ShaderProgramRejectedException exception)
+            {
+                if (strictShaders)
+                {
+                    if (_speculative)
+                    {
+                        program = RefuseProgram(out stage, out _);
+                        return false;
+                    }
 
-            program = default;
-            stage = default;
-            rejection = exception.Message;
-            return false;
+                    throw SubmissionScheduler.Fatal(exception.Message);
+                }
+
+                program = default;
+                stage = default;
+                rejection = exception.Message;
+                return false;
+            }
         }
     }
 
@@ -1507,7 +1552,7 @@ internal sealed partial class ShaderProgramCache
         {
             if (!pending.Link.IsCompleted)
             {
-                throw new ShaderProgramPendingException();
+                throw new ShaderProgramPendingException(pending.Link);
             }
 
             _pendingLinks.Remove(source.Hash);
@@ -1526,10 +1571,11 @@ internal sealed partial class ShaderProgramCache
         var capturePrewarm = _host.ShaderPrewarm is not null;
         var frontend = source.Registered.Frontend;
         var preferHeapRecords = PrefersHeapRecords(source);
-        _pendingLinks.Add(source.Hash, (linkedKey, Task.Run(() =>
+        var link = Task.Run(() =>
             LinkProgram(caller, library, stage, hash, userDataBase, userDataCount, waveSize, null, runtimeRecords, callMarks, bindlessHeap,
-                capturePrewarm, frontend, preferHeapRecords))));
-        throw new ShaderProgramPendingException();
+                capturePrewarm, frontend, preferHeapRecords));
+        _pendingLinks.Add(source.Hash, (linkedKey, link));
+        throw new ShaderProgramPendingException(link);
     }
 
     private static ShaderStageResources CreateStageResources(
@@ -1873,7 +1919,7 @@ internal sealed partial class ShaderProgramCache
         {
             if (!pending.Translation.IsCompleted)
             {
-                throw new ShaderProgramPendingException();
+                throw new ShaderProgramPendingException(pending.Translation);
             }
 
             _pendingTranslations.Remove(source.Hash);
@@ -1921,7 +1967,7 @@ internal sealed partial class ShaderProgramCache
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
         var usesTessellationData = options.Tessellation is not null || tessellationHull is not null;
-        _pendingTranslations[source.Hash] = new(entry, specialization, pushDataCursor, Task.Run(() =>
+        var work = Task.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
@@ -1933,8 +1979,9 @@ internal sealed partial class ShaderProgramCache
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
-        }));
-        throw new ShaderProgramPendingException();
+        });
+        _pendingTranslations[source.Hash] = new(entry, specialization, pushDataCursor, work);
+        throw new ShaderProgramPendingException(work);
     }
 
     // Table blocks are for graphics stages: compute programs that read their buffers through them gave wrong results
