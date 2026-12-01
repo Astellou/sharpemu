@@ -164,7 +164,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var work = new ShaderPrewarmQueue<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)>(pending,
                 static item => item.Record.Linked is null ? null : item.Record.Hash);
-            var workerCount = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
+            var workerCount = PrewarmWorkerCount;
             var host = (IShaderPipelineHost)this;
             var sharedInt64Atomics = host.SharedInt64AtomicsEnabled;
             var execGuardElision = host.ExecGuardElisionEnabled;
@@ -241,13 +241,20 @@ internal static unsafe partial class VulkanVideoPresenter
         // The compute and graphics prewarms share one pool of below-normal threads.
         private PrewarmPool PrewarmWorkers => _prewarmPool ??= new PrewarmPool(() => _shaderPrewarmStopping);
 
+        // The compute prewarm workers, unless SHARPEMU_PREWARM_WORKERS raises it. The driver compiles each pipeline on the
+        // calling thread, so more workers spread the driver's compiler wider until its own locks saturate.
+        internal static int PrewarmWorkerCount =>
+            int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_PREWARM_WORKERS"), out var workers) && workers > 0
+                ? Math.Min(workers, Environment.ProcessorCount)
+                : Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
+
         // The whole pipelines sessions created (RecordGraphics), built again with their stage programs. Each one goes to the
         // device pipeline cache, where the session's creation of the same pipeline finds the driver's compile; the stage
         // programs and their modules go when the lane ends.
         private void StartPipelinePrewarm(IReadOnlyList<PipelinePrewarmItem> items, IGuestGpuBackend compiler, Action finished)
         {
             var work = new ConcurrentQueue<PipelinePrewarmItem>(items);
-            var workerCount = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
+            var workerCount = PrewarmWorkerCount;
             Interlocked.Add(ref _shaderPrewarmWorkers, workerCount);
             PrewarmWorkers.Add(new PrewarmPool.Lane(items.Count,
                 (out float start) =>
