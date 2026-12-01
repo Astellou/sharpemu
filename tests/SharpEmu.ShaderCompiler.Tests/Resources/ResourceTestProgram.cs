@@ -178,12 +178,15 @@ internal static class ResourceTestProgram
     public static (ShaderResourcePlan Plan, SpecializedResourceInfo Resources, BindingLayout Layout) Prepare(
         Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool usesDispatchThreadLimits = false, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
-        bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false)
+        bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false,
+        Action<ShaderResourcePlan, ResourceSpecialization>? specialize = null)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
             scalarDataOnDevice: scalarDataOnDevice);
-        var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
+        var specialization = ResourceSpecialization.Default(plan.Info);
+        specialize?.Invoke(plan, specialization);
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(program, userDataBase, userDataCount, plan.Graph.ExcludedUserDataRegisters),
@@ -201,11 +204,11 @@ internal static class ResourceTestProgram
 
     public static ShaderCompileRequest Request(Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool bindlessNullDescriptors = false, bool bindlessHeap = false, bool callRecords = false, bool callMarks = false,
-        bool scalarDataOnDevice = false, bool tableBlock = false)
+        bool scalarDataOnDevice = false, bool tableBlock = false, Action<ShaderResourcePlan, ResourceSpecialization>? specialize = null)
     {
         var (plan, resources, layout) = Prepare(program, stage, userDataBase, userDataCount, pushDataStartDword,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
-            scalarDataOnDevice: scalarDataOnDevice, tableBlock: tableBlock);
+            scalarDataOnDevice: scalarDataOnDevice, tableBlock: tableBlock, specialize: specialize);
         return new ShaderCompileRequest(plan, resources, layout)
         {
             PixelOutputs = stage == ShaderStage.Pixel ? [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)] : [],

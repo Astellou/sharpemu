@@ -101,9 +101,8 @@ public sealed class MeshWaveDeviceTests(HeadlessVulkanFixture fixture) : IClassF
                 MoveVector(8, 0, unchecked((uint)byteOffset)),
                 BufferAccess(12, "BufferLoadFormatXyzw", 8, dwords: 4, vectorData: 4, offsetEnabled: true),
                 BufferAccess(20, "BufferStoreDwordx4", 12, dwords: 4, vectorData: 4), EndProgram(28));
-            var (plan, resources, layout) = Prepare(program, mesh ? ShaderStage.Mesh : ShaderStage.Compute);
-            resources.Info.Buffers[0].DescriptorFormat = format;
-            resources.Info.Buffers[0].DescriptorSwizzle = swizzle;
+            var (plan, resources, layout) = Prepare(program, mesh ? ShaderStage.Mesh : ShaderStage.Compute,
+                specialize: (_, specialization) => specialization.Buffers[0] = new BufferSpecialization(format, swizzle));
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
                 WaveSize = 64, LocalSizeX = 64,

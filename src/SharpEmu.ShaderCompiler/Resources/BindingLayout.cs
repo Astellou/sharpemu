@@ -385,6 +385,10 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // (ShaderResourceInfo.UsesIndexedBuffers); otherwise none.
     public uint BufferStrideCount { get; init; }
 
+    // The descriptor word 3 (format and destination select) of every buffer binding, one to a dword, when some
+    // formatted buffer's format is unknown at compile time and is read at run time instead; otherwise none.
+    public uint BufferWordCount { get; init; }
+
     // The store channel map (RuntimeImageSwizzle.StoreChannelMap) of every written image that takes its destination select
     // from shader data (ShaderResourceInfo.UsesRuntimeImageSwizzles), in image order, two to a dword (16 bits each).
     public uint StorageImageSwizzleCount { get; init; }
@@ -423,7 +427,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint StorageImageSwizzlesDword => BufferStridesDword + (BufferStrideCount + 1) / 2;
 
-    public uint HeapViewsDword => StorageImageSwizzlesDword + (StorageImageSwizzleCount + 1) / 2;
+    public uint BufferWordsDword => StorageImageSwizzlesDword + (StorageImageSwizzleCount + 1) / 2;
+
+    public uint HeapViewsDword => BufferWordsDword + BufferWordCount;
 
     public uint ShaderDataDwordCount => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
 
@@ -692,11 +698,14 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         var mipStatisticsCount = info.Images.Any(static image => image.MipStatistics) ? (uint)info.Images.Count : 0u;
         usesBufferLengths &= memoryOffsetCount != 0 && !usesTableBlock;
         var bufferStrideCount = info.UsesIndexedBuffers ? (uint)info.Buffers.Count : 0u;
+        var bufferWordCount = info.Buffers.Any(static buffer => buffer.Formatted && buffer.DescriptorFormat == DescriptorConstants.InvalidFormat)
+            ? (uint)info.Buffers.Count
+            : 0u;
         var storageImageSwizzleCount = info.UsesRuntimeImageSwizzles ? RuntimeImageSwizzle.SlotCount(info.Images) : 0u;
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
             (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
-            (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 + info.HeapViewCount * HeapView.DwordCount;
+            (bufferStrideCount + 1) / 2 + bufferWordCount + (storageImageSwizzleCount + 1) / 2 + info.HeapViewCount * HeapView.DwordCount;
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -811,6 +820,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             CallArgumentCount = callArgumentCount,
             CallTargetCount = callTargetCount,
             BufferStrideCount = bufferStrideCount,
+            BufferWordCount = bufferWordCount,
             StorageImageSwizzleCount = storageImageSwizzleCount,
             UsesBindlessHeap = info.UsesBindlessHeap,
             HeapViewCount = info.HeapViewCount,
@@ -838,6 +848,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         CallArgumentCount == other.CallArgumentCount &&
         CallTargetCount == other.CallTargetCount &&
         BufferStrideCount == other.BufferStrideCount &&
+        BufferWordCount == other.BufferWordCount &&
         StorageImageSwizzleCount == other.StorageImageSwizzleCount &&
         UsesBindlessHeap == other.UsesBindlessHeap &&
         HeapViewCount == other.HeapViewCount &&

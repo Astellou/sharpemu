@@ -28,10 +28,9 @@ public sealed class BufferFormatWrapDeviceTests(HeadlessVulkanFixture fixture) :
             MoveVector(8, 0, 0xFFFF_FFFC + misalignment),
             BufferAccess(16, "BufferLoadFormatXyzw", 8, dwords: 4, vectorData: 4, offsetEnabled: true),
             BufferAccess(24, "BufferStoreDwordx4", 12, dwords: 4, vectorData: 4), EndProgram(32));
-        var (plan, resources, layout) = Prepare(program);
-        // 32_32_32_32 UINT; x = Y, y = Z, z = W, w = 0.
-        resources.Info.Buffers[0].DescriptorFormat = 75;
-        resources.Info.Buffers[0].DescriptorSwizzle = 5 | (6 << 3) | (7 << 6);
+        var (plan, resources, layout) = Prepare(program, specialize: (_, specialization) =>
+            // 32_32_32_32 UINT; x = Y, y = Z, z = W, w = 0.
+            specialization.Buffers[0] = new BufferSpecialization(75, 5 | (6 << 3) | (7 << 6)));
         var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = 64 };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);

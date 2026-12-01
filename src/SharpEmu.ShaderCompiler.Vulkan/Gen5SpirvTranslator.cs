@@ -167,6 +167,7 @@ public static partial class Gen5SpirvTranslator
         private readonly HashSet<uint> _flagVariables = [];
         private uint _runtimeBufferBiases;
         private uint _runtimeBufferStrides;
+        private uint _runtimeBufferWords;
         // One Private variable per register the program touches, declared on first use. A whole
         // register-file array is kept only for the VGPRs of a program that indexes them at run time
         // (V_MOVREL*): MoltenVK lowers a 512-entry private array to thread memory, and every
@@ -4137,7 +4138,11 @@ public static partial class Gen5SpirvTranslator
             var specialized = info.Buffers[bindingIndex];
             var descriptorFormat = specialized.DescriptorFormat;
             var descriptorSwizzle = specialized.DescriptorSwizzle;
-            var descriptorWord3 = UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
+            // A deferred binding reads its descriptor word 3 (format and destination select) at run time.
+            var deferredWord3 = descriptorFormat == DescriptorConstants.InvalidFormat && _runtimeBufferWords != 0;
+            var descriptorWord3 = deferredWord3
+                ? RuntimeBufferWord3(bindingIndex)
+                : UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
 
             var scalarOffset = instruction.Sources.Count > 2
                 ? GetRawSource(instruction, 2)
@@ -4303,8 +4308,22 @@ public static partial class Gen5SpirvTranslator
             if (FormatD16Components(instruction.Opcode) is var storedHalves and not 0 &&
                 instruction.Opcode.StartsWith("BufferStoreFormat", StringComparison.Ordinal))
             {
-                if (descriptorFormat == 0)
+                if (descriptorFormat == 0 && !deferredWord3)
                 {
+                    return true;
+                }
+
+                if (deferredWord3)
+                {
+                    var deferredUnified = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
+                    var (_, deferredNumberFormat) = DecodeGfx10BufferFormat(deferredUnified);
+                    EmitExecConditional(() => EmitRuntimeBufferFormatStore(
+                        deferredUnified,
+                        storedHalves,
+                        component => LoadDeferredBufferD16Component(control.VectorData,
+                            component + (IsFormatD16High(instruction.Opcode) ? 1u : 0u), deferredNumberFormat),
+                        componentBytes => IsBufferElementInRange(bindingIndex, byteAddress, UInt(componentBytes - 1)),
+                        element => StoreBufferElementIds(bindingIndex, byteAddress, element)));
                     return true;
                 }
 
@@ -4323,8 +4342,14 @@ public static partial class Gen5SpirvTranslator
             if (instruction.Opcode is "BufferStoreFormatX" or "BufferStoreFormatXy" or
                 "BufferStoreFormatXyz" or "BufferStoreFormatXyzw")
             {
-                if (descriptorFormat == 0)
+                if (descriptorFormat == 0 && !deferredWord3)
                 {
+                    return true;
+                }
+
+                if (deferredWord3)
+                {
+                    EmitExecConditional(() => EmitDeferredBufferFormatStore(bindingIndex, byteAddress, control, descriptorWord3));
                     return true;
                 }
 
@@ -5412,6 +5437,20 @@ public static partial class Gen5SpirvTranslator
                 : Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, half), UInt(0), UInt(16)));
         }
 
+        // The deferred form of LoadBufferD16Component: the number format is a run-time value, so its three cases
+        // (float, uint, sint) are selected in the module.
+        private uint LoadDeferredBufferD16Component(uint vectorData, uint component, uint numberFormat)
+        {
+            var packed = LoadV(vectorData + component / 2);
+            var asFloat = Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, Ext(62, _vec2Type, packed), component & 1));
+            var half = BitwiseAnd(ShiftRightLogical(packed, UInt((component & 1) * 16)), UInt(0xFFFF));
+            var asSint = Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, half), UInt(0), UInt(16)));
+            var isSint = _module.AddInstruction(SpirvOp.IEqual, _boolType, numberFormat, UInt(5));
+            var integer = _module.AddInstruction(SpirvOp.Select, _uintType, isSint, asSint, half);
+            var isFloat = _module.AddInstruction(SpirvOp.ULessThan, _boolType, numberFormat, UInt(4));
+            return _module.AddInstruction(SpirvOp.Select, _uintType, isFloat, asFloat, integer);
+        }
+
         // Check the first and last dwords of the required range together.
         private uint IsBufferElementInRange(int bindingIndex, uint byteAddress, uint lastByteOffset)
         {
@@ -5560,10 +5599,29 @@ public static partial class Gen5SpirvTranslator
             Gen5BufferMemoryControl control)
         {
             var unifiedFormat = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
+            EmitRuntimeBufferFormatStore(
+                unifiedFormat,
+                control.DwordCount,
+                component => LoadV(control.VectorData + component),
+                elementBytes => IsDeviceBufferByteRangeInRange(size, byteAddress, elementBytes),
+                element => StoreDeviceElementBits(baseAddress, byteAddress, element));
+        }
+
+        // The shared core of a formatted store whose format is a run-time value: the registers are converted for every
+        // store shape (DeviceFormatStoreShape), and the shape of the run-time format selects the bits and mask of each
+        // dword. The formats are disjoint, so at most one shape is selected; with none, every mask is zero and nothing
+        // is stored. One masked store per dword then serves every format.
+        private void EmitRuntimeBufferFormatStore(
+            uint unifiedFormat,
+            uint componentCount,
+            Func<uint, uint> loadComponent,
+            Func<uint, uint> elementInRange,
+            Action<IReadOnlyList<(uint Value, uint Mask)>> storeElement)
+        {
             var shapes = new List<(DeviceFormatStoreShape Shape, List<uint> Formats)>();
             for (uint format = 1; format <= 0x7F; format++)
             {
-                if (!TryGetDeviceFormatStoreShape(format, control.DwordCount, out var shape))
+                if (!TryGetDeviceFormatStoreShape(format, componentCount, out var shape))
                 {
                     continue;
                 }
@@ -5600,7 +5658,7 @@ public static partial class Gen5SpirvTranslator
                     matches = matches == 0 ? match : _module.AddInstruction(SpirvOp.LogicalOr, _boolType, matches, match);
                 }
 
-                var selected = LogicalAnd(matches, IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
+                var selected = LogicalAnd(matches, elementInRange(shape.ElementBytes));
                 var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
                 for (var index = 0; index < element.Length; index++)
                 {
@@ -5610,7 +5668,7 @@ public static partial class Gen5SpirvTranslator
                 for (var component = 0; component < shape.Components.Length; component++)
                 {
                     var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
-                    var register = LoadV(control.VectorData + (uint)component);
+                    var register = loadComponent((uint)component);
                     var dword = (int)(byteOffset / 4);
                     if (bitCount == 32)
                     {
@@ -5641,7 +5699,24 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            StoreDeviceElementBits(baseAddress, byteAddress, stored);
+            storeElement(stored);
+        }
+
+        // The deferred form of a formatted store through a bound buffer: the descriptor word 3 is a run-time value,
+        // so the store goes through the shared shape machine and lands as masked dword stores in the binding.
+        private void EmitDeferredBufferFormatStore(
+            int bindingIndex,
+            uint byteAddress,
+            Gen5BufferMemoryControl control,
+            uint descriptorWord3)
+        {
+            var unifiedFormat = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
+            EmitRuntimeBufferFormatStore(
+                unifiedFormat,
+                control.DwordCount,
+                component => LoadV(control.VectorData + component),
+                elementBytes => IsBufferElementInRange(bindingIndex, byteAddress, UInt(elementBytes - 1)),
+                element => StoreBufferElementIds(bindingIndex, byteAddress, element));
         }
 
         // What a device store's branch for one format depends on: the bytes its element spans, and for each stored component
@@ -6451,6 +6526,56 @@ public static partial class Gen5SpirvTranslator
                             aligned,
                             UInt(0),
                             ShiftRightLogical(UInt(previousMask), carryShift)));
+                }
+
+                StoreBufferMaskedWord(
+                    bindingIndex,
+                    index == 0 ? firstDword : IAdd(firstDword, UInt((uint)index)),
+                    value,
+                    mask);
+            }
+        }
+
+        // The deferred form of StoreBufferElementBits: values and masks are ids, so each touched
+        // dword keeps the bits outside the element's run-time mask.
+        private void StoreBufferElementIds(int bindingIndex, uint byteAddress, IReadOnlyList<(uint Value, uint Mask)> element)
+        {
+            var alignment = BitwiseAnd(byteAddress, UInt(3));
+            var shift = ShiftLeftLogical(alignment, UInt(3));
+            var aligned = _module.AddInstruction(SpirvOp.IEqual, _boolType, alignment, UInt(0));
+            var carryShift = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(32), shift);
+            var firstDword = ShiftRightLogical(byteAddress, UInt(2));
+            for (var index = 0; index <= element.Count; index++)
+            {
+                var value = UInt(0);
+                var mask = UInt(0);
+                if (index < element.Count)
+                {
+                    var (elementValue, elementMask) = element[index];
+                    value = ShiftLeftLogical(elementValue, shift);
+                    mask = ShiftLeftLogical(elementMask, shift);
+                }
+
+                if (index > 0)
+                {
+                    // An unaligned element carries its high bits into the next dword.
+                    var (previousValue, previousMask) = element[index - 1];
+                    value = BitwiseOr(
+                        value,
+                        _module.AddInstruction(
+                            SpirvOp.Select,
+                            _uintType,
+                            aligned,
+                            UInt(0),
+                            ShiftRightLogical(previousValue, carryShift)));
+                    mask = BitwiseOr(
+                        mask,
+                        _module.AddInstruction(
+                            SpirvOp.Select,
+                            _uintType,
+                            aligned,
+                            UInt(0),
+                            ShiftRightLogical(previousMask, carryShift)));
                 }
 
                 StoreBufferMaskedWord(
@@ -10070,6 +10195,21 @@ public static partial class Gen5SpirvTranslator
                 SpirvOp.AccessChain,
                 _privateUintPointer,
                 _runtimeBufferStrides,
+                UInt(checked((uint)binding)));
+
+        // The descriptor word 3 (format and destination select) of a binding whose format is unknown at compile
+        // time and is read from the binding's V# at run time, like the stride of an indexed access.
+        private uint RuntimeBufferWord3(int binding) =>
+            _runtimeBufferWords != 0 && (uint)binding < _request.Bindings.BufferWordCount
+                ? CapturedBufferValue(_bufferWordValues, binding) ?? Load(_uintType, RuntimeBufferWord3Pointer(binding))
+                : throw new ResourcePlanException(
+                    $"buffer binding {binding} has a deferred format, but the layout carries {_request.Bindings.BufferWordCount} buffer words");
+
+        private uint RuntimeBufferWord3Pointer(int binding) =>
+            _module.AddInstruction(
+                SpirvOp.AccessChain,
+                _privateUintPointer,
+                _runtimeBufferWords,
                 UInt(checked((uint)binding)));
 
         private uint VectorPointer(uint register)
