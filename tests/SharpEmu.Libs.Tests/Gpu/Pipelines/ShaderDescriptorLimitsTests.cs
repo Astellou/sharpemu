@@ -33,6 +33,26 @@ public sealed unsafe class ShaderDescriptorLimitsTests
         Assert.Equal(DescriptorHeap.PoolCapacity.StorageImages, budget.StorageImages);
     }
 
+    // The update-after-bind limits count the heap set's arrays too: the room beside them bounds a compute heap layout, and
+    // none is left (a compact layout) where the heap fills a limit. The graphics budget keeps heap layouts compact.
+    [Fact]
+    public void HeapLayoutsFitTheRoomTheUpdateAfterBindLimitsLeaveBesideTheHeap()
+    {
+        var indexing = new PhysicalDeviceDescriptorIndexingProperties
+        {
+            MaxPerStageDescriptorUpdateAfterBindSampledImages = 1100, MaxDescriptorSetUpdateAfterBindSampledImages = 1200,
+            MaxPerStageDescriptorUpdateAfterBindSamplers = 300, MaxDescriptorSetUpdateAfterBindSamplers = 250,
+            MaxPerStageUpdateAfterBindResources = 1400,
+        };
+        var room = ShaderDescriptorLimits.HeapRoom(indexing, heapImages: 1000, heapSamplers: 200, heapResources: 1201);
+        Assert.Equal(new BindlessHeapRoom(100, 50, 199), room);
+        var budget = ShaderDescriptorLimits.ComputeImageLimits(new PhysicalDeviceLimits { MaxPerStageResources = 27 }, room);
+        Assert.Equal((100u, 50u, 199u), (budget.HeapSampledImages, budget.HeapSamplers, budget.HeapResources));
+        Assert.Equal(new BindlessHeapRoom(0, 50, 199),
+            ShaderDescriptorLimits.HeapRoom(indexing with { MaxPerStageDescriptorUpdateAfterBindSampledImages = 1000 }, 1000, 200, 1201));
+        Assert.Equal(0u, ShaderDescriptorLimits.GraphicsImageLimits(new PhysicalDeviceLimits { MaxPerStageResources = 27 }).HeapResources);
+    }
+
     // The two stages of a pipeline built whole share one set and one pool, so each takes half of both.
     [Fact]
     public void StableGraphicsBudgetHalvesTheSetAndPoolLimits()

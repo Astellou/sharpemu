@@ -156,6 +156,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private bool _bindlessHeapSupported;
+        // The room the update-after-bind limits leave beside the heap set (ShaderDescriptorLimits.HeapRoom); none without the heap.
+        private Gpu.Pipelines.BindlessHeapRoom _bindlessHeapRoom;
 
         // shaderSampledImageArrayNonUniformIndexing as enabled on the device; it stays enabled when the heap layout is refused.
         private bool _nonUniformSampledImageIndexing;
@@ -225,6 +227,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _bindlessHeapSupported = false;
                 return;
             }
+
+            _bindlessHeapRoom = Gpu.Pipelines.ShaderDescriptorLimits.HeapRoom(indexing, images, samplers, images + samplers + 1);
 
             // Every stage a program that reads heap records can run in, the stages of a tessellated pipeline too.
             var stages = ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit | ShaderStageFlags.ComputeBit |

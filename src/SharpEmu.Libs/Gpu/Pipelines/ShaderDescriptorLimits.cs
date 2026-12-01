@@ -6,11 +6,14 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
+internal readonly record struct BindlessHeapRoom(uint SampledImages, uint Samplers, uint Resources);
+
 internal static class ShaderDescriptorLimits
 {
     // Compute owns its set. A larger layout can use an allocated set instead of push descriptors,
-    // but must fit one pool as well as the per-stage and per-set device limits.
-    public static StableImageDescriptorLimits ComputeImageLimits(PhysicalDeviceLimits limits)
+    // but must fit one pool as well as the per-stage and per-set device limits. A compute layout with heap records fits
+    // heapRoom as well (BindlessHeapRoom); none leaves it compact.
+    public static StableImageDescriptorLimits ComputeImageLimits(PhysicalDeviceLimits limits, BindlessHeapRoom heapRoom = default)
     {
         var pool = DescriptorHeap.PoolCapacity;
         return new(
@@ -18,7 +21,22 @@ internal static class ShaderDescriptorLimits
             Math.Min(Math.Min(limits.MaxPerStageDescriptorStorageImages, limits.MaxDescriptorSetStorageImages), pool.StorageImages),
             Math.Min(Math.Min(limits.MaxPerStageDescriptorSamplers, limits.MaxDescriptorSetSamplers), pool.Samplers),
             Math.Min(Math.Min(limits.MaxPerStageDescriptorStorageBuffers, limits.MaxDescriptorSetStorageBuffers), pool.StorageBuffers),
-            limits.MaxPerStageResources);
+            limits.MaxPerStageResources,
+            heapRoom.SampledImages, heapRoom.Samplers, heapRoom.Resources);
+    }
+
+    // The update-after-bind limits count the descriptors of every set of a layout, the bindless heap set's arrays among them:
+    // what they leave beside those arrays is the room for the program's own set.
+    public static BindlessHeapRoom HeapRoom(in PhysicalDeviceDescriptorIndexingProperties indexing, ulong heapImages, ulong heapSamplers,
+        ulong heapResources)
+    {
+        static uint Left(uint limit, ulong used) => limit > used ? (uint)Math.Min(limit - used, uint.MaxValue) : 0;
+        return new(
+            Math.Min(Left(indexing.MaxPerStageDescriptorUpdateAfterBindSampledImages, heapImages),
+                Left(indexing.MaxDescriptorSetUpdateAfterBindSampledImages, heapImages)),
+            Math.Min(Left(indexing.MaxPerStageDescriptorUpdateAfterBindSamplers, heapSamplers),
+                Left(indexing.MaxDescriptorSetUpdateAfterBindSamplers, heapSamplers)),
+            Left(indexing.MaxPerStageUpdateAfterBindResources, heapResources));
     }
 
     // A graphics stage shares its set and pool with the pipeline's other stage when the pipeline is built whole, so each

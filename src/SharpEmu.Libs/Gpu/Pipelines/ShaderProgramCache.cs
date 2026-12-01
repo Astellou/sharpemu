@@ -1671,9 +1671,12 @@ internal sealed partial class ShaderProgramCache
             preferHeapRecords: preferHeapRecords);
 
     // A program an earlier session had to replan (PreferHeapRecords) is planned so from the start, as its prewarm record is.
+    // A compute program always is: an indirect image table binds every image it can select, so each set of candidates its
+    // dispatches bind is one more module to compile, while a heap record reads its descriptor at run time.
     private bool PrefersHeapRecords(ShaderSource source) =>
         _host.SupportsBindlessHeap &&
-        _host.ShaderPrewarm?.PrefersHeapRecords(source.Hash, source.CodeSize, source.ContinuationAddressOffset) == true;
+        (source.Stage == ShaderStage.Compute ||
+         _host.ShaderPrewarm?.PrefersHeapRecords(source.Hash, source.CodeSize, source.ContinuationAddressOffset) == true);
 
     // An indirect image table binds every image it can select, and this program's selects more than a draw may bind. Plans
     // it again so the sampled images the bindless heap can serve are heap records, read at run time through descriptor set 1,

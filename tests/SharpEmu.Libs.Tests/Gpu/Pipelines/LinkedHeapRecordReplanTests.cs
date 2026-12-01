@@ -78,6 +78,8 @@ public sealed class LinkedHeapRecordReplanTests : IDisposable
     private static ProgramSourceEntry LinkedEntry(PipelineTestGuest guest) =>
         Assert.Single(guest.Programs.Entries, entry => entry.RuntimeCallRecords);
 
+    // A compute program plans its images as heap records from the start (ShaderProgramCache.PrefersHeapRecords); a replan
+    // keeps its call record policy all the same.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -88,7 +90,7 @@ public sealed class LinkedHeapRecordReplanTests : IDisposable
         var guest = CreateGuest(list, callMarks);
         Compile(guest);
         var entry = LinkedEntry(guest);
-        Assert.False(entry.Plan.PreferredHeapRecords);
+        Assert.True(entry.Plan.PreferredHeapRecords);
 
         var replan = Assert.IsType<Func<ShaderSource, StageCompileOptions, ShaderResourcePlan>>(entry.ReplanWithHeapRecords);
         var replanned = replan(Source(guest), PipelineTestGuest.ComputeOptions(32));

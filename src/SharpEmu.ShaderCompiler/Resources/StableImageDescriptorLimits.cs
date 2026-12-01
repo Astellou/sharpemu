@@ -5,18 +5,23 @@ namespace SharpEmu.ShaderCompiler.Resources;
 
 // Zero limits preserve compact bindings. Admission depends only on the immutable plan and host
 // limits, never on descriptor equality or the current image formats. Samplers still coalesce.
+// HeapSampledImages, HeapSamplers and HeapResources are the room the per-stage update-after-bind limits leave beside the
+// bindless heap set: those limits count the descriptors of every set, so a plan with heap records binds its other images
+// one per slot only within them as well. Zero keeps such plans compact.
 public readonly record struct StableImageDescriptorLimits(
-    uint SampledImages, uint StorageImages, uint Samplers, uint StorageBuffers, uint Resources)
+    uint SampledImages, uint StorageImages, uint Samplers, uint StorageBuffers, uint Resources,
+    uint HeapSampledImages = 0, uint HeapSamplers = 0, uint HeapResources = 0)
 {
     internal bool Fits(ShaderResourcePlan plan)
     {
         var info = plan.Info;
         // The caller passes the stage's own budget: graphics stages share a set when a pipeline is built whole
         // (ShaderDescriptorLimits.GraphicsImageLimits). Linked, heap and candidate layouts need a separate
-        // bound on their full demand; dynamic storage images can add a descriptor for every mip.
+        // bound on their full demand; dynamic storage images can add a descriptor for every mip. Heap layouts fit the room
+        // beside the heap set too (below).
         if (Resources == 0 || info.Images.Count == 0 ||
             plan.RequiresSpecializationMemory || plan.IndirectImages.Count != 0 || plan.BufferCandidateTables.Count != 0 ||
-            info.UsesBindlessHeap || info.UsesCallRecords || info.UsesCallMarks ||
+            (info.UsesBindlessHeap && HeapResources == 0) || info.UsesCallRecords || info.UsesCallMarks ||
             Gen5ShaderCallLinker.IsLinked(plan.Graph.Program) ||
             plan.Graph.Program.Instructions.Any(instruction => instruction.Opcode is "SSwappcB64" or "SCallB64") ||
             plan.DescriptorSources.Any(source => source.IndirectImage is not null) ||
@@ -35,6 +40,8 @@ public readonly record struct StableImageDescriptorLimits(
         if (info.UsesDeviceAddressFallback) buffers++;
         if (BindingLayout.UsesGlobalDataShare(plan.Graph.Program)) buffers++;
         return sampled <= SampledImages && storage <= StorageImages && samplers <= Samplers &&
-            buffers <= StorageBuffers && sampled + storage + buffers <= Resources;
+            buffers <= StorageBuffers && sampled + storage + buffers <= Resources &&
+            (!info.UsesBindlessHeap ||
+                (sampled <= HeapSampledImages && samplers <= HeapSamplers && sampled + storage + buffers <= HeapResources));
     }
 }

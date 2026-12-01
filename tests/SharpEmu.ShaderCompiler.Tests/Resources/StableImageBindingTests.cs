@@ -54,6 +54,40 @@ public sealed class StableImageBindingTests
         Assert.False(Plan(default, stage).StableImageBindings);
     }
 
+    // A heap record read at a lane-chosen offset, and an image whose T# user data s32..s39 hold.
+    private static Gen5ShaderProgram HeapAndDirectImageProgram() => Program(
+        MoveScalarRegister(0, 16, 0),
+        MoveScalarRegister(4, 17, 1),
+        MoveScalarRegister(8, 18, 2),
+        MoveScalarRegister(12, 19, 3),
+        MoveScalarRegister(16, 24, 4),
+        MoveScalarRegister(20, 25, 5),
+        MoveScalarRegister(24, 26, 6),
+        MoveScalarRegister(28, 27, 7),
+        ReadFirstLane(32, 106, 7),
+        Sop2(36, "SLshlB32", 106, Gen5Operand.Scalar(106), Operand(5)),
+        ScalarBufferLoad(40, 16, destination: 0, count: 8, dynamicOffsetRegister: 106),
+        Image(48, "ImageSample", 0, 24),
+        Image(56, "ImageSample", 32, 24),
+        EndProgram(64));
+
+    // The update-after-bind limits count the heap set's arrays with the program's own set, so a plan with heap records binds
+    // its other images one per slot only within the room they leave beside the heap (HeapSampledImages and the rest).
+    [Theory]
+    [InlineData(0u, 0u, 0u, false)]
+    [InlineData(16u, 4u, 19u, true)]
+    [InlineData(0u, 4u, 19u, false)]
+    [InlineData(16u, 3u, 19u, false)]
+    [InlineData(16u, 4u, 4u, false)]
+    public void AHeapPlanFitsTheRoomBesideTheHeapSet(uint heapImages, uint heapSamplers, uint heapResources, bool expected)
+    {
+        var plan = ShaderResourcePlan.Extract(HeapAndDirectImageProgram(), ShaderStage.Compute, Hash, 0, 64, bindlessHeap: true,
+            stableImageLimits: Limits with { HeapSampledImages = heapImages, HeapSamplers = heapSamplers, HeapResources = heapResources });
+        Assert.True(plan.Info.UsesBindlessHeap);
+        Assert.Single(plan.HeapRecords);
+        Assert.Equal(expected, plan.StableImageBindings);
+    }
+
     [Fact]
     public void DynamicMipAndIndirectPlansStayCompact()
     {
