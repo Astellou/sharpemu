@@ -2413,7 +2413,7 @@ internal sealed partial class ShaderProgramCache
             TessellationHull = tessellationHull,
             CooperativeWave64Workgroup = tessellationHull is not null,
             HostWave64Supported = info.WaveSize == 64 && hostWave64Supported,
-            HostComputeSubgroup32 = info.WaveSize == 64 && !hostWave64Supported && hostComputeSubgroup32,
+            HostComputeSubgroup32 = !(info.WaveSize == 64 && hostWave64Supported) && hostComputeSubgroup32,
             EnableExecGuardElision = info.WaveSize != 64 || execGuardElision,
             IeeeMode = info.IeeeMode,
             TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,

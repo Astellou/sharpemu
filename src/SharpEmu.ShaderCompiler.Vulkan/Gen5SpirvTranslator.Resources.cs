@@ -239,6 +239,7 @@ public static partial class Gen5SpirvTranslator
                 _ => Gen5SpirvStage.Compute,
             };
             _module.KeepsFloatRounding = _stage is not (Gen5SpirvStage.Pixel or Gen5SpirvStage.Compute);
+            _module.SubgroupsHave32Lanes = _stage == Gen5SpirvStage.Compute && request.HostComputeSubgroup32;
             _pixelOutputBindings = request.PixelOutputs;
             _usesPixelValidMask =
                 _stage == Gen5SpirvStage.Pixel &&

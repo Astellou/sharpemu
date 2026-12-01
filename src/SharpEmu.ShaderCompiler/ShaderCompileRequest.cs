@@ -320,6 +320,7 @@ public sealed class ShaderCompileRequest
     public uint WaveSize { get; init; } = 32;
     // True when the pipeline runs on a 64-lane host subgroup, so one subgroup is one guest Wave64.
     public bool HostWave64Supported { get; init; }
+    // True when a compute pipeline is pinned to 32-lane host subgroups (the host's subgroup lane id is below 32).
     public bool HostComputeSubgroup32 { get; init; }
     public bool EnableExecGuardElision { get; init; } = true;
     public bool IeeeMode { get; init; }

@@ -225,6 +225,36 @@ public sealed class Gen5WaveLoweringTests
         Assert.Equal(Compile32(false), Compile32(true));
     }
 
+    // v_cmp_lt_u32 vcc then v_cndmask_b32 reading vcc: each lane tests its own bit of the ballot. On subgroups pinned to
+    // 32 lanes the lane id needs no wrap to 5 bits, so the test folds back to the lane's own comparison.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Wave32_OwnLaneBallotTestFoldsOnPinned32LaneSubgroups(bool hostSubgroup32)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            Vopc(0, "VCmpLtU32", Operand(5), 1),
+            Vop2(4, "VCndmaskB32", 2, Gen5Operand.Vector(3), Gen5Operand.Vector(4)),
+            EndProgram(8)));
+        var configured = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32,
+            HostComputeSubgroup32 = hostSubgroup32,
+            LocalSizeX = 64,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(configured, out var shader, out var error), error);
+        var module = Parse(shader.Spirv);
+
+        var ballots = module.Instructions.Where(i => i.Op == SpirvOp.GroupNonUniformBallot).Select(i => i.Operands[1]).ToHashSet();
+        var ballotWords = module.Instructions
+            .Where(i => i.Op == SpirvOp.CompositeExtract && ballots.Contains(i.Operands[2]))
+            .Select(i => i.Operands[1])
+            .ToHashSet();
+        var ballotTests = module.Instructions.Count(i => i.Op == SpirvOp.BitwiseAnd &&
+            (ballotWords.Contains(i.Operands[2]) || ballotWords.Contains(i.Operands[3])));
+        Assert.Equal(hostSubgroup32, ballotTests == 0);
+    }
+
     [Theory]
     [InlineData(Lowering.Wave32)]
     [InlineData(Lowering.NativeWave64)]

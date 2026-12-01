@@ -41,6 +41,11 @@ public sealed partial class SpirvModuleBuilder
     private readonly HashSet<uint> _entryIds = [];
     private readonly HashSet<uint> _laneIdInputs = [];
     private readonly HashSet<uint> _laneIdValues = [];
+
+    // Set when every subgroup the module runs in has 32 lanes: a subgroup lane id is then below 32.
+    public bool SubgroupsHave32Lanes { get; set; }
+
+    private bool IsBoundedLaneId(uint id) => SubgroupsHave32Lanes && _laneIdValues.Contains(id);
     private readonly Dictionary<uint, int> _predecessorCounts = [];
     private readonly HashSet<uint> _emittedLabels = [];
     private readonly Dictionary<uint, List<(uint Block, BlockState State)>> _incomingStates = [];
@@ -851,6 +856,11 @@ public sealed partial class SpirvModuleBuilder
             return value;
         }
 
+        if (IsBoundedLaneId(id))
+        {
+            return 31;
+        }
+
         if (Defines(id, SpirvOp.ShiftRightLogical, out var shift) && IsIntegerConstant(shift.Operands[1], out var amount) &&
             amount < 32)
         {
@@ -970,6 +980,10 @@ public sealed partial class SpirvModuleBuilder
                 IsIntegerConstant(operands[3], out var limit) && UpperBound(operands[2]) <= limit:
                 result = operands[2];
                 return true;
+            case SpirvOp.ULessThan when operands.Length == 2 && IsIntegerConstant(operands[1], out var bound) &&
+                IntegerWidth(TypeOf(operands[0])) == 32 && UpperBound(operands[0]) < bound:
+                result = ConstantBool(true);
+                return true;
             case SpirvOp.IEqual or SpirvOp.INotEqual when operands.Length == 2:
                 return TrySimplifyZeroTest(opcode == SpirvOp.INotEqual, resultType, operands, out result);
             case SpirvOp.Bitcast when operands.Length == 1:
@@ -1056,6 +1070,10 @@ public sealed partial class SpirvModuleBuilder
                     result = Keep(operands[1]);
                 }
                 else if (operands[0] == operands[1])
+                {
+                    result = Keep(operands[0]);
+                }
+                else if (rightConstant && (right & 31) == 31 && IsBoundedLaneId(operands[0]))
                 {
                     result = Keep(operands[0]);
                 }
@@ -1213,6 +1231,11 @@ public sealed partial class SpirvModuleBuilder
         if (IsIntegerConstant(value, out var constant))
         {
             return constant;
+        }
+
+        if (IsBoundedLaneId(value))
+        {
+            return 31;
         }
 
         if (depth > MaxWordSplitDepth || !_definitions.TryGetValue(value, out var definition))
