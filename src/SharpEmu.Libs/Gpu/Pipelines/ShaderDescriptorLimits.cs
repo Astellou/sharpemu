@@ -6,14 +6,11 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
-internal readonly record struct BindlessHeapRoom(uint SampledImages, uint Samplers, uint Resources);
-
 internal static class ShaderDescriptorLimits
 {
     // Compute owns its set. A larger layout can use an allocated set instead of push descriptors,
-    // but must fit one pool as well as the per-stage and per-set device limits. A compute layout with heap records fits
-    // heapRoom as well (BindlessHeapRoom); none leaves it compact.
-    public static StableImageDescriptorLimits ComputeImageLimits(PhysicalDeviceLimits limits, BindlessHeapRoom heapRoom = default)
+    // but must fit one pool as well as the per-stage and per-set device limits.
+    public static StableImageDescriptorLimits ComputeImageLimits(PhysicalDeviceLimits limits)
     {
         var pool = DescriptorHeap.PoolCapacity;
         return new(
@@ -21,22 +18,44 @@ internal static class ShaderDescriptorLimits
             Math.Min(Math.Min(limits.MaxPerStageDescriptorStorageImages, limits.MaxDescriptorSetStorageImages), pool.StorageImages),
             Math.Min(Math.Min(limits.MaxPerStageDescriptorSamplers, limits.MaxDescriptorSetSamplers), pool.Samplers),
             Math.Min(Math.Min(limits.MaxPerStageDescriptorStorageBuffers, limits.MaxDescriptorSetStorageBuffers), pool.StorageBuffers),
-            limits.MaxPerStageResources,
-            heapRoom.SampledImages, heapRoom.Samplers, heapRoom.Resources);
+            limits.MaxPerStageResources);
     }
 
-    // The update-after-bind limits count the descriptors of every set of a layout, the bindless heap set's arrays among them:
-    // what they leave beside those arrays is the room for the program's own set.
-    public static BindlessHeapRoom HeapRoom(in PhysicalDeviceDescriptorIndexingProperties indexing, ulong heapImages, ulong heapSamplers,
-        ulong heapResources)
+    // Set 1 is a pool of native descriptors addressed through the feedback map. Its size is independent
+    // of the guest record numbers. Leave room for set 0 before assigning capacity to those pools.
+    internal static (uint Images, uint Samplers, bool FitsOrdinary) SizeBindlessHeap(StableImageDescriptorLimits ordinary,
+        PhysicalDeviceDescriptorIndexingProperties limits, uint requestedImages, uint requestedSamplers)
     {
-        static uint Left(uint limit, ulong used) => limit > used ? (uint)Math.Min(limit - used, uint.MaxValue) : 0;
-        return new(
-            Math.Min(Left(indexing.MaxPerStageDescriptorUpdateAfterBindSampledImages, heapImages),
-                Left(indexing.MaxDescriptorSetUpdateAfterBindSampledImages, heapImages)),
-            Math.Min(Left(indexing.MaxPerStageDescriptorUpdateAfterBindSamplers, heapSamplers),
-                Left(indexing.MaxDescriptorSetUpdateAfterBindSamplers, heapSamplers)),
-            Left(indexing.MaxPerStageUpdateAfterBindResources, heapResources));
+        var imageLimit = Math.Min(limits.MaxDescriptorSetUpdateAfterBindSampledImages, limits.MaxPerStageDescriptorUpdateAfterBindSampledImages);
+        var samplerLimit = Math.Min(limits.MaxDescriptorSetUpdateAfterBindSamplers, limits.MaxPerStageDescriptorUpdateAfterBindSamplers);
+        var images = Math.Min(requestedImages, imageLimit - Math.Min(imageLimit, ordinary.SampledImages));
+        var samplers = Math.Min(requestedSamplers, samplerLimit - Math.Min(samplerLimit, ordinary.Samplers));
+        if (images >= 2 && samplers >= 2 && FitsAlongsideHeap(ordinary, limits, images, samplers))
+            return (images, samplers, true);
+
+        // A device that cannot reserve the ordinary budget still uses compact set-zero bindings.
+        return (requestedImages, requestedSamplers, false);
+    }
+
+    // Update-after-bind pipeline limits count both the heap and ordinary set. Reserve the whole ordinary
+    // compute budget so the compiler can admit its concrete candidate table without knowing the heap layout.
+    internal static bool FitsAlongsideHeap(StableImageDescriptorLimits ordinary, PhysicalDeviceDescriptorIndexingProperties limits,
+        ulong heapImages, ulong heapSamplers, uint ordinaryStages = 1)
+    {
+        var sampled = heapImages + ordinary.SampledImages;
+        var samplers = heapSamplers + ordinary.Samplers;
+        var buffers = 1UL + ordinary.StorageBuffers; // The heap feedback buffer.
+        var ordinaryResources = Math.Min(ordinary.Resources, (ulong)ordinary.SampledImages + ordinary.StorageImages + ordinary.StorageBuffers);
+        // Per-stage limits see that stage's ordinary bindings. Per-set limits count all sets in the pipeline layout.
+        return sampled <= limits.MaxPerStageDescriptorUpdateAfterBindSampledImages &&
+            heapImages + (ulong)ordinaryStages * ordinary.SampledImages <= limits.MaxDescriptorSetUpdateAfterBindSampledImages &&
+            samplers <= limits.MaxPerStageDescriptorUpdateAfterBindSamplers &&
+            heapSamplers + (ulong)ordinaryStages * ordinary.Samplers <= limits.MaxDescriptorSetUpdateAfterBindSamplers &&
+            buffers <= limits.MaxPerStageDescriptorUpdateAfterBindStorageBuffers &&
+            1 + (ulong)ordinaryStages * ordinary.StorageBuffers <= limits.MaxDescriptorSetUpdateAfterBindStorageBuffers &&
+            ordinary.StorageImages <= limits.MaxPerStageDescriptorUpdateAfterBindStorageImages &&
+            (ulong)ordinaryStages * ordinary.StorageImages <= limits.MaxDescriptorSetUpdateAfterBindStorageImages &&
+            heapImages + heapSamplers + 1 + ordinaryResources + ordinary.Samplers <= limits.MaxPerStageUpdateAfterBindResources;
     }
 
     // A graphics stage shares its set and pool with the pipeline's other stage when the pipeline is built whole, so each

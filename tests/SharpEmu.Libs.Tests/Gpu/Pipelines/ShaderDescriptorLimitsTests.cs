@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using Xunit;
 
@@ -9,6 +10,63 @@ namespace SharpEmu.Libs.Tests.Gpu.Pipelines;
 
 public sealed unsafe class ShaderDescriptorLimitsTests
 {
+    [Fact]
+    public void BindlessHeapReservesTheOrdinaryBindingsBeforeAllocatingPhysicalSlots()
+    {
+        var limits = new PhysicalDeviceDescriptorIndexingProperties
+        {
+            MaxDescriptorSetUpdateAfterBindSampledImages = 32, MaxPerStageDescriptorUpdateAfterBindSampledImages = 30,
+            MaxDescriptorSetUpdateAfterBindSamplers = 16, MaxPerStageDescriptorUpdateAfterBindSamplers = 17,
+            MaxDescriptorSetUpdateAfterBindStorageImages = 8, MaxPerStageDescriptorUpdateAfterBindStorageImages = 8,
+            MaxDescriptorSetUpdateAfterBindStorageBuffers = 8, MaxPerStageDescriptorUpdateAfterBindStorageBuffers = 8,
+            MaxPerStageUpdateAfterBindResources = 100,
+        };
+        var ordinary = new StableImageDescriptorLimits(5, 2, 3, 3, 20);
+        Assert.False(ShaderDescriptorLimits.FitsAlongsideHeap(ordinary, limits, 30, 16));
+        Assert.Equal((25u, 13u, true), ShaderDescriptorLimits.SizeBindlessHeap(ordinary, limits, 30, 16));
+        Assert.Equal((20u, 10u, true), ShaderDescriptorLimits.SizeBindlessHeap(ordinary, limits, 20, 10));
+        limits.MaxDescriptorSetUpdateAfterBindStorageBuffers = 3;
+        Assert.Equal((30u, 16u, false), ShaderDescriptorLimits.SizeBindlessHeap(ordinary, limits, 30, 16));
+    }
+
+    [Fact]
+    public void BindlessAdmissionIncludesTheOrdinarySetAndHeapFeedback()
+    {
+        var limits = new PhysicalDeviceDescriptorIndexingProperties
+        {
+            MaxDescriptorSetUpdateAfterBindSampledImages = 9, MaxPerStageDescriptorUpdateAfterBindSampledImages = 9,
+            MaxDescriptorSetUpdateAfterBindSamplers = 5, MaxPerStageDescriptorUpdateAfterBindSamplers = 5,
+            MaxDescriptorSetUpdateAfterBindStorageImages = 2, MaxPerStageDescriptorUpdateAfterBindStorageImages = 2,
+            MaxDescriptorSetUpdateAfterBindStorageBuffers = 4, MaxPerStageDescriptorUpdateAfterBindStorageBuffers = 4,
+            MaxPerStageUpdateAfterBindResources = 20,
+        };
+        var ordinary = new StableImageDescriptorLimits(5, 2, 3, 3, 10);
+        Assert.True(ShaderDescriptorLimits.FitsAlongsideHeap(ordinary, limits, 4, 2));
+        limits.MaxPerStageUpdateAfterBindResources--;
+        Assert.False(ShaderDescriptorLimits.FitsAlongsideHeap(ordinary, limits, 4, 2));
+        limits.MaxPerStageUpdateAfterBindResources++;
+        limits.MaxDescriptorSetUpdateAfterBindStorageBuffers--;
+        Assert.False(ShaderDescriptorLimits.FitsAlongsideHeap(ordinary, limits, 4, 2));
+    }
+
+    [Fact]
+    public void GraphicsHeapAdmissionReservesBothStagesAcrossTheLayout()
+    {
+        var stage = new StableImageDescriptorLimits(5, 2, 3, 3, 10);
+        var limits = new PhysicalDeviceDescriptorIndexingProperties
+        {
+            MaxPerStageDescriptorUpdateAfterBindSampledImages = 9, MaxDescriptorSetUpdateAfterBindSampledImages = 14,
+            MaxPerStageDescriptorUpdateAfterBindStorageImages = 2, MaxDescriptorSetUpdateAfterBindStorageImages = 4,
+            MaxPerStageDescriptorUpdateAfterBindSamplers = 5, MaxDescriptorSetUpdateAfterBindSamplers = 8,
+            MaxPerStageDescriptorUpdateAfterBindStorageBuffers = 4, MaxDescriptorSetUpdateAfterBindStorageBuffers = 7,
+            MaxPerStageUpdateAfterBindResources = 20,
+        };
+        Assert.True(ShaderDescriptorLimits.FitsAlongsideHeap(stage, limits, 4, 2, ordinaryStages: 2));
+        limits.MaxDescriptorSetUpdateAfterBindSampledImages--;
+        Assert.False(ShaderDescriptorLimits.FitsAlongsideHeap(stage, limits, 4, 2, ordinaryStages: 2));
+        Assert.True(ShaderDescriptorLimits.FitsAlongsideHeap(stage, limits, 4, 2));
+    }
+
     [Fact]
     public void StableComputeBudgetUsesPerStagePerSetAndPoolLimits()
     {
@@ -31,26 +89,6 @@ public sealed unsafe class ShaderDescriptorLimitsTests
         budget = ShaderDescriptorLimits.ComputeImageLimits(limits);
         Assert.Equal(DescriptorHeap.PoolCapacity.SampledImages, budget.SampledImages);
         Assert.Equal(DescriptorHeap.PoolCapacity.StorageImages, budget.StorageImages);
-    }
-
-    // The update-after-bind limits count the heap set's arrays too: the room beside them bounds a compute heap layout, and
-    // none is left (a compact layout) where the heap fills a limit. The graphics budget keeps heap layouts compact.
-    [Fact]
-    public void HeapLayoutsFitTheRoomTheUpdateAfterBindLimitsLeaveBesideTheHeap()
-    {
-        var indexing = new PhysicalDeviceDescriptorIndexingProperties
-        {
-            MaxPerStageDescriptorUpdateAfterBindSampledImages = 1100, MaxDescriptorSetUpdateAfterBindSampledImages = 1200,
-            MaxPerStageDescriptorUpdateAfterBindSamplers = 300, MaxDescriptorSetUpdateAfterBindSamplers = 250,
-            MaxPerStageUpdateAfterBindResources = 1400,
-        };
-        var room = ShaderDescriptorLimits.HeapRoom(indexing, heapImages: 1000, heapSamplers: 200, heapResources: 1201);
-        Assert.Equal(new BindlessHeapRoom(100, 50, 199), room);
-        var budget = ShaderDescriptorLimits.ComputeImageLimits(new PhysicalDeviceLimits { MaxPerStageResources = 27 }, room);
-        Assert.Equal((100u, 50u, 199u), (budget.HeapSampledImages, budget.HeapSamplers, budget.HeapResources));
-        Assert.Equal(new BindlessHeapRoom(0, 50, 199),
-            ShaderDescriptorLimits.HeapRoom(indexing with { MaxPerStageDescriptorUpdateAfterBindSampledImages = 1000 }, 1000, 200, 1201));
-        Assert.Equal(0u, ShaderDescriptorLimits.GraphicsImageLimits(new PhysicalDeviceLimits { MaxPerStageResources = 27 }).HeapResources);
     }
 
     // The two stages of a pipeline built whole share one set and one pool, so each takes half of both.
