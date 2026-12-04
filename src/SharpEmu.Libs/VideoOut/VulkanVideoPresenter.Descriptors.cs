@@ -1943,7 +1943,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             WriteBufferStrides(prepared, shaderData);
-            WriteBufferWords(prepared, shaderData);
             // Each written image's store channel map, from its bound T# (RuntimeImageSwizzle).
             RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, info.Images, snapshot.Images);
             if (layout.MipStatisticsCount != 0)
@@ -1986,22 +1985,6 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < layout.BufferStrideCount; index++)
             {
                 shaderData[layout.BufferStridesDword + (uint)index / 2] |= prepared.BufferSources[index].Descriptor.Stride << (index % 2 * 16);
-            }
-        }
-
-        // The descriptor word 3 (format and destination select) of each binding whose format the shader reads at
-        // run time, one to a dword.
-        private static void WriteBufferWords(PreparedStageBindings prepared, uint[] shaderData)
-        {
-            var layout = prepared.Layout;
-            if (layout.BufferWordCount == 0)
-            {
-                return;
-            }
-
-            for (var index = 0; index < layout.BufferWordCount; index++)
-            {
-                shaderData[layout.BufferWordsDword + index] = prepared.BufferSources[index].Descriptor.Word3;
             }
         }
 

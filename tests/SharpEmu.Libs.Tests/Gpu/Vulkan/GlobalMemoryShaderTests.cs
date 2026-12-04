@@ -324,38 +324,6 @@ public class GlobalMemoryShaderTests(HeadlessVulkanFixture fixture, ITestOutputH
         Assert.Equal(expected, RunOnce(vulkan, shader, initial));
     }
 
-    // A deferred descriptor's word 3 arrives at run time: the store converts with the run-time
-    // format and writes nothing while the descriptor stays invalid (word 3 = 0).
-    public static IEnumerable<object[]> DeferredDescriptorStoreCases()
-    {
-        // run-time descriptor word 3, the four source registers, the bytes expected at MemoryOffset
-        yield return [0u, Words(1, 2, 3, 4), null!];
-        // 32_32_32_32 float keeps the register bits whole.
-        yield return [(77u << 12) | IdentitySwizzle, Words(1, 2, 3, 4),
-            Words(1, 2, 3, 4).SelectMany(BitConverter.GetBytes).ToArray()];
-        // 16 float stores the first register's low half as a half.
-        yield return [(13u << 12) | IdentitySwizzle, Floats(1f, 2f, 3f, 4f), Bytes(0x00, 0x3C)];
-    }
-
-    [Theory]
-    [MemberData(nameof(DeferredDescriptorStoreCases))]
-    public void DeferredDescriptorStores_ConvertByTheRunTimeWord3(uint descriptorWord3, uint[] sources, byte[]? expectedBytes)
-    {
-        var vulkan = fixture.Vulkan;
-        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
-
-        var initial = CreateInput();
-        for (var index = 0; index < sources.Length; index++)
-            WriteWord(initial, index * 4, sources[index]);
-        var expected = (byte[])initial.Clone();
-        initial.AsSpan(0, 64).CopyTo(expected.AsSpan(RegisterOutputOffset, 64));
-        expectedBytes?.CopyTo(expected.AsSpan(MemoryOffset));
-
-        var shader = CompileTypedShader(Format32x4Float, 0u, MemoryOffset, opcode: 7, SourceRegister, typed: false);
-        var result = RunOnce(vulkan, shader, initial, bufferWords: [descriptorWord3, descriptorWord3]);
-        Assert.Equal(expected, result);
-    }
-
     // D16 format stores (MUBUF opcodes 132-135) hold two components in each register, the first in the low half: halves
     // for the float and normalized formats, 16-bit integers for the integer ones. The descriptor format converts each
     // component as a 32-bit format store would.
@@ -522,7 +490,7 @@ public class GlobalMemoryShaderTests(HeadlessVulkanFixture fixture, ITestOutputH
 
     private sealed record ShaderFixture(ShaderResourcePlan Plan, uint[] UserData, uint LocalSizeX);
 
-    private byte[] RunOnce(HeadlessVulkan vulkan, ShaderFixture fixture, byte[] initial, uint threadCount = 1, bool traceMissingPage = false, bool expectFault = true, uint[]? bufferWords = null)
+    private byte[] RunOnce(HeadlessVulkan vulkan, ShaderFixture fixture, byte[] initial, uint threadCount = 1, bool traceMissingPage = false, bool expectFault = true)
     {
         bool ReadWordFromFixture(ulong address, out uint value)
         {
@@ -573,7 +541,7 @@ public class GlobalMemoryShaderTests(HeadlessVulkanFixture fixture, ITestOutputH
             flattenedTable[slot + 1] = (uint)(BufferAddress >> 32);
             flattenedTable[slot + 2] = BufferBytes;
         }
-        harness.Run(() => runner.Dispatch(fixture.UserData, bindings, 1, flattenedTable: flattenedTable, bufferWords: bufferWords));
+        harness.Run(() => runner.Dispatch(fixture.UserData, bindings, 1, flattenedTable: flattenedTable));
         var result = harness.ReadBack(records.Handle, 0, BufferBytes);
         if (traceMissingPage)
         {

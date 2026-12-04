@@ -408,15 +408,6 @@ public static partial class Gen5SpirvTranslator
                 _interfaces.Add(_runtimeBufferStrides);
             }
 
-            if (layout.BufferWordCount != 0)
-            {
-                var wordArrayType = _module.TypeArray(_uintType, layout.BufferWordCount);
-                _runtimeBufferWords = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Private, wordArrayType),
-                    SpirvStorageClass.Private, _module.ConstantNull(wordArrayType));
-                _module.AddName(_runtimeBufferWords, "guestBufferWord3");
-                _interfaces.Add(_runtimeBufferWords);
-            }
-
             if (info.UsesDeviceAddresses || _stage == Gen5SpirvStage.Mesh || layout.UsesTessellationData || layout.UsesTableBlock)
             {
                 _module.AddCapability(SpirvCapability.PhysicalStorageBufferAddresses);
@@ -741,11 +732,6 @@ public static partial class Gen5SpirvTranslator
                 Store(RuntimeBufferStridePointer((int)buffer), stride);
             }
 
-            for (uint buffer = 0; buffer < layout.BufferWordCount; buffer++)
-            {
-                Store(RuntimeBufferWord3Pointer((int)buffer), LoadShaderDataDword(UInt(layout.BufferWordsDword + buffer)));
-            }
-
             if (layout.UsesTableBlock)
             {
                 Store(_tableBlock, Pair64(LoadShaderDataDword(UInt(layout.TableBlockDword)), LoadShaderDataDword(UInt(layout.TableBlockDword + 1))));
@@ -792,7 +778,6 @@ public static partial class Gen5SpirvTranslator
         private readonly Dictionary<int, uint> _bufferLengthValues = [];
         private readonly Dictionary<int, uint> _bufferBiasValues = [];
         private readonly Dictionary<int, uint> _bufferStrideValues = [];
-        private readonly Dictionary<int, uint> _bufferWordValues = [];
         private uint _bufferValuesFunction;
 
         // The per-buffer byte biases, strides and table-block bases and lengths, read once per function after they are stored
@@ -822,11 +807,6 @@ public static partial class Gen5SpirvTranslator
             for (var buffer = 0; buffer < _request.Bindings.BufferStrideCount; buffer++)
             {
                 _bufferStrideValues[buffer] = Load(_uintType, RuntimeBufferStridePointer(buffer));
-            }
-
-            for (var buffer = 0; buffer < _request.Bindings.BufferWordCount; buffer++)
-            {
-                _bufferWordValues[buffer] = Load(_uintType, RuntimeBufferWord3Pointer(buffer));
             }
         }
 

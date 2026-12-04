@@ -58,16 +58,15 @@ public sealed class BufferStoreFormatD16HiDeviceTests(HeadlessVulkanFixture fixt
             BufferAccess(12, "BufferStoreFormatD16HiX", 8, 0, 1, vectorData: 4, offsetEnabled: true, vectorAddress: 1),
             EndProgram(20),
         };
+        var (plan, resources, layout) = Prepare(Program([.. instructions]));
         var storeResource = MemoryAccessInfo.NoResource;
-        var (plan, resources, layout) = Prepare(Program([.. instructions]), specialize: (extracted, specialization) =>
+        for (var index = 0; index < plan.Memory.Count; index++)
         {
-            for (var index = 0; index < extracted.Memory.Count; index++)
-            {
-                if (extracted.Memory[index].Opcode == "BufferStoreFormatD16HiX") storeResource = extracted.Memory[index].Resource;
-            }
+            if (plan.Memory[index].Opcode == "BufferStoreFormatD16HiX") storeResource = plan.Memory[index].Resource;
+        }
 
-            specialization.Buffers[(int)storeResource] = new BufferSpecialization(format, IdentitySwizzle);
-        });
+        resources.Info.Buffers[(int)storeResource].DescriptorFormat = format;
+        resources.Info.Buffers[(int)storeResource].DescriptorSwizzle = IdentitySwizzle;
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = Threads };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);

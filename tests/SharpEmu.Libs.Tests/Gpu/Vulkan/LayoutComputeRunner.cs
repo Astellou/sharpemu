@@ -230,8 +230,7 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         ulong[]? callTargets = null,
         uint[]? bufferStrides = null,
         IReadOnlyList<uint[]>? imageDescriptors = null,
-        uint[]? tessellationData = null,
-        uint[]? bufferWords = null)
+        uint[]? tessellationData = null)
     {
         var vk = _harness.Vk;
         var device = _harness.Device.Device;
@@ -266,18 +265,6 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         {
             for (var index = 0; index < memoryOffsets.Length; index++)
                 shaderData[layout.MemoryOffsetDword + (uint)index / 4] |= (memoryOffsets[index] & 0xFF) << (index % 4 * 8);
-        }
-
-        // Each deferred buffer binding's descriptor word 3, as the presenter's WriteBufferWords writes it.
-        if (bufferWords is not null)
-        {
-            if (bufferWords.Length != (int)layout.BufferWordCount)
-            {
-                throw new InvalidOperationException($"The dispatch requires {layout.BufferWordCount} buffer words, got {bufferWords.Length}.");
-            }
-
-            for (var index = 0; index < bufferWords.Length; index++)
-                shaderData[layout.BufferWordsDword + (uint)index] = bufferWords[index];
         }
 
         // The V# stride of each buffer binding, as BindBuffers writes it, for indexed buffer accesses.

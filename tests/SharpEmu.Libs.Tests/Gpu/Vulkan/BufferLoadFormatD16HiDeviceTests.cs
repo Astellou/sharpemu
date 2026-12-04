@@ -87,17 +87,15 @@ public sealed class BufferLoadFormatD16HiDeviceTests(HeadlessVulkanFixture fixtu
         instructions.Add(BufferAccess(pc, "BufferStoreDword", 4, 0, 1, vectorData: 4, offsetEnabled: true, vectorAddress: 1));
         pc += 8;
         instructions.Add(EndProgram(pc));
+        var (plan, resources, layout) = Prepare(Program([.. instructions]));
         var loadResource = MemoryAccessInfo.NoResource;
-        var (plan, resources, layout) = Prepare(Program([.. instructions]), specialize: (extracted, specialization) =>
+        for (var index = 0; index < plan.Memory.Count; index++)
         {
-            for (var index = 0; index < extracted.Memory.Count; index++)
-            {
-                if (extracted.Memory[index].Opcode == loadOpcode) loadResource = extracted.Memory[index].Resource;
-            }
+            if (plan.Memory[index].Opcode == loadOpcode) loadResource = plan.Memory[index].Resource;
+        }
 
-            specialization.Buffers[(int)loadResource] = new BufferSpecialization(format, IdentitySwizzle);
-        });
-
+        resources.Info.Buffers[(int)loadResource].DescriptorFormat = format;
+        resources.Info.Buffers[(int)loadResource].DescriptorSwizzle = IdentitySwizzle;
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = Threads };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
