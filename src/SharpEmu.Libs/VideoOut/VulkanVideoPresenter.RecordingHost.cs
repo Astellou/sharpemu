@@ -60,7 +60,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _guestBacking = presenter._guestBacking;
             _descriptorHeap = presenter._descriptorHeap;
             _contentUploads = presenter._contentUploads;
-            _gpuCommandProfile = worker ? null : presenter._gpuCommandProfile;
+            _gpuCommandProfile = presenter._gpuCommandProfile;
             _renderHostLimits = presenter._renderHostLimits;
             if (worker)
             {

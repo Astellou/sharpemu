@@ -14,12 +14,15 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
     private readonly Device _device;
     private readonly CommandPool _pool;
     private readonly VulkanCommandProfile? _profile;
+    private readonly int _profileCapacity;
 
-    public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile)
+    public VulkanCommandPool(Vk vk, Device device, uint queueFamilyIndex, VulkanCommandProfile? profile,
+        int profileCapacity = VulkanCommandProfile.QueryCapacity)
     {
         _vk = vk;
         _device = device;
         _profile = profile;
+        _profileCapacity = profileCapacity;
         var poolInfo = new CommandPoolCreateInfo
         {
             SType = StructureType.CommandPoolCreateInfo,
@@ -55,6 +58,7 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
 
     public void FreeBuffer(nint buffer)
     {
+        _profile?.ReleaseBuffer(buffer);
         var command = new CommandBuffer(buffer);
         _vk.FreeCommandBuffers(_device, _pool, 1, &command);
     }
@@ -69,7 +73,7 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
             Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
         };
         VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
-        _profile?.BeginBuffer(new CommandBuffer(buffer));
+        _profile?.BeginBuffer(new CommandBuffer(buffer), _profileCapacity);
     }
 
     public void EndBuffer(nint buffer, bool hostRead)
@@ -189,7 +193,7 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
 
     public IGpuCommandBufferSource CreateBufferSource()
     {
-        var pool = new VulkanCommandPool(_vk, _device, _queueFamilyIndex, null);
+        var pool = new VulkanCommandPool(_vk, _device, _queueFamilyIndex, CommandProfile, VulkanCommandProfile.WorkerQueryCapacity);
         lock (_pools)
         {
             _pools.Add(pool);

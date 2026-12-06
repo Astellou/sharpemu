@@ -9,9 +9,15 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 internal sealed unsafe class VulkanCommandProfile : IDisposable
 {
     internal const int QueryCapacity = 8192;
+    // A worker segment records a slice of a pass, so a smaller pool covers it.
+    internal const int WorkerQueryCapacity = 1024;
     private const int KeyCapacity = 4096;
     private const int ReportedKeys = 20;
-    private const int BufferCapacity = 64;
+    // Without per-command markers a buffer holds only its begin and tail timestamps, so every buffer can be profiled.
+    private const int BufferCapacity = 16384;
+    // Workers record and the render thread submits and collects concurrently.
+    private readonly object _gate = new();
+    private readonly double[] _kindMilliseconds = new double[Enum.GetValues<IntervalKind>().Length];
     private readonly Vk _vulkan;
     private readonly Device _device;
     private readonly float _timestampPeriod;
@@ -42,10 +48,11 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
         public double MeshGroups;
     }
 
-    private sealed class BufferQueries(QueryPool pool)
+    private sealed class BufferQueries(QueryPool pool, int capacity)
     {
         public readonly QueryPool Pool = pool;
-        public readonly Marker[] Markers = new Marker[QueryCapacity];
+        public readonly int Capacity = capacity;
+        public readonly Marker[] Markers = new Marker[capacity];
         public int Count;
         public bool Submitted;
     }
@@ -70,36 +77,53 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
     internal int ProfiledBufferCount => _buffers.Count;
     internal bool Supported => _timestampBits > 0 && _timestampPeriod > 0;
 
-    public void BeginBuffer(CommandBuffer command)
+    public void BeginBuffer(CommandBuffer command, int capacity = QueryCapacity)
     {
         if (!Supported)
             return;
-        if (!_buffers.TryGetValue(command.Handle, out var queries))
+        if (!PerCommandMarkers)
+            capacity = 2;
+        lock (_gate)
         {
-            if (_buffers.Count == BufferCapacity)
-                return;
-            var createInfo = new QueryPoolCreateInfo
+            if (!_buffers.TryGetValue(command.Handle, out var queries))
             {
-                SType = StructureType.QueryPoolCreateInfo,
-                QueryType = QueryType.Timestamp,
-                QueryCount = QueryCapacity,
-            };
-            var result = _vulkan.CreateQueryPool(_device, &createInfo, null, out var pool);
-            if (result != Result.Success)
-            {
-                _write($"[PERF][GPU_INTERVAL] query_pool_failed={result}");
-                return;
+                if (_buffers.Count == BufferCapacity)
+                    return;
+                var createInfo = new QueryPoolCreateInfo
+                {
+                    SType = StructureType.QueryPoolCreateInfo,
+                    QueryType = QueryType.Timestamp,
+                    QueryCount = (uint)capacity,
+                };
+                var result = _vulkan.CreateQueryPool(_device, &createInfo, null, out var pool);
+                if (result != Result.Success)
+                {
+                    _write($"[PERF][GPU_INTERVAL] query_pool_failed={result}");
+                    return;
+                }
+                queries = new BufferQueries(pool, capacity);
+                _buffers.Add(command.Handle, queries);
             }
-            queries = new BufferQueries(pool);
-            _buffers.Add(command.Handle, queries);
-        }
 
-        // The command ring reuses a buffer only after its submission completes.
-        Collect(queries);
-        queries.Count = 1;
-        queries.Submitted = false;
-        _vulkan.CmdResetQueryPool(command, queries.Pool, 0, QueryCapacity);
-        _vulkan.CmdWriteTimestamp2(command, PipelineStageFlags2.TopOfPipeBit, queries.Pool, 0);
+            // The command ring reuses a buffer only after its submission completes.
+            Collect(queries);
+            queries.Count = 1;
+            queries.Submitted = false;
+            _vulkan.CmdResetQueryPool(command, queries.Pool, 0, (uint)queries.Capacity);
+            _vulkan.CmdWriteTimestamp2(command, PipelineStageFlags2.TopOfPipeBit, queries.Pool, 0);
+        }
+    }
+
+    // A buffer is freed only once its submission completed, so its results are collected before the pool goes.
+    public void ReleaseBuffer(nint command)
+    {
+        lock (_gate)
+        {
+            if (!_buffers.Remove(command, out var queries))
+                return;
+            Collect(queries);
+            _vulkan.DestroyQueryPool(_device, queries.Pool, null);
+        }
     }
 
     public void WriteMarker(CommandBuffer command, IntervalKind kind, ulong pipeline = 0, uint first = 0, uint second = 0, uint third = 0, MeshDrawState meshState = default)
@@ -109,27 +133,33 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
             return;
         }
 
-        if (!_buffers.TryGetValue(command.Handle, out var queries))
+        lock (_gate)
         {
-            _skippedMarkers++;
-            return;
-        }
-        if (queries.Count >= QueryCapacity - (kind == IntervalKind.Tail ? 0 : 1))
-        {
-            _skippedMarkers++;
-            return;
-        }
+            if (!_buffers.TryGetValue(command.Handle, out var queries))
+            {
+                _skippedMarkers++;
+                return;
+            }
+            if (queries.Count >= queries.Capacity - (kind == IntervalKind.Tail ? 0 : 1))
+            {
+                _skippedMarkers++;
+                return;
+            }
 
-        var index = queries.Count++;
-        queries.Markers[index] = new Marker(new IntervalKey(kind, pipeline), first, second, third, meshState);
-        // Completion intervals do not isolate shader stages or eliminate overlap with later work.
-        _vulkan.CmdWriteTimestamp2(command, PipelineStageFlags2.BottomOfPipeBit, queries.Pool, (uint)index);
+            var index = queries.Count++;
+            queries.Markers[index] = new Marker(new IntervalKey(kind, pipeline), first, second, third, meshState);
+            // Completion intervals do not isolate shader stages or eliminate overlap with later work.
+            _vulkan.CmdWriteTimestamp2(command, PipelineStageFlags2.BottomOfPipeBit, queries.Pool, (uint)index);
+        }
     }
 
     public void MarkSubmitted(nint command)
     {
-        if (_buffers.TryGetValue(command, out var queries))
-            queries.Submitted = true;
+        lock (_gate)
+        {
+            if (_buffers.TryGetValue(command, out var queries))
+                queries.Submitted = true;
+        }
     }
 
     internal static ulong ElapsedTicks(ulong start, ulong end, uint validBits) =>
@@ -172,6 +202,7 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
             var milliseconds = ElapsedTicks(values[(index - 1) * 2], values[index * 2], _timestampBits) * (double)_timestampPeriod / 1_000_000;
             total.Count++;
             total.Milliseconds += milliseconds;
+            _kindMilliseconds[(int)marker.Key.Kind] += milliseconds;
             if (marker.Key.Kind == IntervalKind.MeshDraw)
                 total.MeshGroups += (double)marker.First * marker.Second * marker.Third;
             if (milliseconds >= _heaviestMilliseconds)
@@ -238,13 +269,18 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
             var (busy, longest) = MergeSpans(_spans);
             var busyMilliseconds = busy * (double)_timestampPeriod / 1_000_000;
             _write(FormattableString.Invariant(
-                $"[PERF][GPU_BUSY] window_s={windowSeconds:F1} submissions={_spans.Count} busy_ms={busyMilliseconds:F1} busy_pct={busyMilliseconds / (windowSeconds * 10):F1} longest_submission_ms={longest * (double)_timestampPeriod / 1_000_000:F2} per_draw_markers={PerCommandMarkers}"));
+                $"[PERF][GPU_BUSY] window_s={windowSeconds:F1} submissions={_spans.Count} busy_ms={busyMilliseconds:F1} busy_pct={busyMilliseconds / (windowSeconds * 10):F1} longest_submission_ms={longest * (double)_timestampPeriod / 1_000_000:F2} per_draw_markers={PerCommandMarkers} profiled_buffers={_buffers.Count}"));
         }
 
         _spans.Clear();
         if (_totals.Count != 0 || _skippedMarkers != 0 || _unavailableBuffers != 0)
         {
             _write($"[PERF][GPU_INTERVAL] completed_ms={_totals.Values.Sum(total => total.Milliseconds):F3} intervals={_totals.Values.Sum(total => (long)total.Count)} skipped_markers={_skippedMarkers} unavailable_buffers={_unavailableBuffers}");
+            var kinds = new System.Text.StringBuilder("[PERF][GPU_INTERVAL] by_kind");
+            foreach (var kind in Enum.GetValues<IntervalKind>())
+                kinds.Append(FormattableString.Invariant($" {kind}={_kindMilliseconds[(int)kind]:F1}"));
+            kinds.Append(FormattableString.Invariant($" profiled_buffers={_buffers.Count}"));
+            _write(kinds.ToString());
             _write($"[PERF][GPU_INTERVAL] heaviest kind={_heaviestMarker.Key.Kind} pipeline={_heaviestMarker.Key.Pipeline} ms={_heaviestMilliseconds:F3} args={_heaviestMarker.First},{_heaviestMarker.Second},{_heaviestMarker.Third} keys={_totals.Count}");
             foreach (var (key, total) in _totals.OrderByDescending(pair => pair.Value.Milliseconds).Take(ReportedKeys))
             {
@@ -259,6 +295,7 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
             }
         }
         _totals.Clear();
+        Array.Clear(_kindMilliseconds);
         _heaviestMarker = default;
         _heaviestMilliseconds = 0;
         _skippedMarkers = 0;
@@ -269,12 +306,15 @@ internal sealed unsafe class VulkanCommandProfile : IDisposable
     public void Dispose()
     {
         // The scheduler drains submissions before it releases device resources.
-        foreach (var queries in _buffers.Values)
+        lock (_gate)
         {
-            Collect(queries);
-            _vulkan.DestroyQueryPool(_device, queries.Pool, null);
+            foreach (var queries in _buffers.Values)
+            {
+                Collect(queries);
+                _vulkan.DestroyQueryPool(_device, queries.Pool, null);
+            }
+            _buffers.Clear();
+            Report();
         }
-        _buffers.Clear();
-        Report();
     }
 }
