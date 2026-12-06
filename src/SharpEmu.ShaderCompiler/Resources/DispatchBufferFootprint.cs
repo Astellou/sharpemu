@@ -317,6 +317,14 @@ public static partial class DispatchBufferFootprint
         {
             if (left < Math.ScaleB(1, -126) || left > Math.ScaleB(1, 126)) return false;
             exact = 1d / left;
+            if ((a.Min & 0x007FFFFF) == 0)
+            {
+                // The translation refines OpFDiv with r + r * (1 - x * r). For a power of two, x * r and 1 - x * r are exact,
+                // fused or not, so the step leaves (1 / x)(1 - d * d): 1 / x when rounded to nearest, one below toward zero.
+                last = BitConverter.SingleToUInt32Bits((float)exact);
+                first = last - 1;
+                return true;
+            }
             // Vulkan OpFDiv permits 2.5 ULP. Eight adjacent representations also cover a binade boundary.
             radius = 8;
         }

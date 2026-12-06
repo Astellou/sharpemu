@@ -306,4 +306,21 @@ public sealed class DeviceRecordCountTests
             Dispatch with { GroupsX = 1 }, new HashSet<uint> { 24 }, out var spans));
         Assert.Equal(20ul, spans[24].Size);
     }
+
+    [Fact]
+    public void RefinedPowerOfTwoReciprocalCannotOverestimate()
+    {
+        // The AMD integer division scales the reciprocal below 2^32 / d; an overestimate would select index 1 << 24.
+        var program = Program(Vop1(0, "VCvtF32U32", 1, Operand(8)),
+            Vop1(4, "VRcpIflagF32", 1, Gen5Operand.Vector(1)),
+            Vop2(8, "VMulF32", 1, Gen5Operand.Vector(1), Operand(0x4F7FFFFE)),
+            Vop1(12, "VCvtU32F32", 1, Gen5Operand.Vector(1)), ReadFirstLane(16, 6, 1),
+            Sop2(20, "SLshrB32", 6, Gen5Operand.Scalar(6), Operand(29)),
+            Sop2(24, "SLshlB32", 6, Gen5Operand.Scalar(6), Operand(24)),
+            Vop1(28, "VMovB32", 1, Gen5Operand.Scalar(6)),
+            BufferAccess(32, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 1), EndProgram(40));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 100, 0x16204], 0,
+            Dispatch with { GroupsX = 1 }, new HashSet<uint> { 32 }, out var spans));
+        Assert.Equal(4ul, spans[32].Size);
+    }
 }
