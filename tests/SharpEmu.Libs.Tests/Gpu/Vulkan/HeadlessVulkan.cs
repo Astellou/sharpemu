@@ -78,6 +78,13 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
 
+    // As on the presenter's device: the f16 fused multiply-add is native (ShaderCompileRequest.NativeFloat16FusedMultiplyAdd).
+    public bool NativeFloat16FusedMultiplyAdd { get; private init; }
+
+    // As on the presenter's device: the 16-bit float controls are set with the 64-bit ones
+    // (ShaderCompileRequest.Float64ControlsWithFloat16).
+    public bool Float64ControlsWithFloat16 { get; private init; }
+
     // As on the presenter's device: shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
     public bool ShaderRoundingModeRteFloat32 { get; private init; }
 
@@ -395,10 +402,16 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         var floatControls = new PhysicalDeviceFloatControlsProperties { SType = StructureType.PhysicalDeviceFloatControlsProperties };
         var floatControlsQuery = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &floatControls };
         vk.GetPhysicalDeviceProperties2(physical, &floatControlsQuery);
-        var nativeFloat16 = float16Features.ShaderFloat16 && floatControls.ShaderRoundingModeRtefloat16 &&
-            floatControls.ShaderDenormPreserveFloat16 && floatControls.ShaderSignedZeroInfNanPreserveFloat16 &&
-            floatControls.RoundingModeIndependence == ShaderFloatControlsIndependence.IndependenceAll &&
+        var float16Controls = float16Features.ShaderFloat16 && floatControls.ShaderRoundingModeRtefloat16 &&
+            floatControls.ShaderDenormPreserveFloat16 && floatControls.ShaderSignedZeroInfNanPreserveFloat16;
+        var float16ControlsAlone = floatControls.RoundingModeIndependence == ShaderFloatControlsIndependence.IndependenceAll &&
             floatControls.DenormBehaviorIndependence == ShaderFloatControlsIndependence.IndependenceAll;
+        var nativeFloat16 = float16Controls && float16ControlsAlone;
+        var float64Controls = float16Controls && !float16ControlsAlone &&
+            floatControls.RoundingModeIndependence != ShaderFloatControlsIndependence.IndependenceNone &&
+            floatControls.DenormBehaviorIndependence != ShaderFloatControlsIndependence.IndependenceNone &&
+            floatControls.ShaderRoundingModeRtefloat64 && floatControls.ShaderDenormPreserveFloat64;
+        var nativeFloat16Fma = nativeFloat16 || float64Controls;
         const string pipelineLibraryExtension = "VK_KHR_pipeline_library";
         const string graphicsPipelineLibraryExtension = "VK_EXT_graphics_pipeline_library";
         var graphicsPipelineLibraryFeatures = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT
@@ -521,7 +534,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             imageAtomicInt64Features.PNext = vulkan13Features.PNext;
             vulkan13Features.PNext = &imageAtomicInt64Features;
         }
-        if (nativeFloat16)
+        if (nativeFloat16Fma)
         {
             float16Features = new PhysicalDeviceShaderFloat16Int8Features
             {
@@ -683,6 +696,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
+            NativeFloat16FusedMultiplyAdd = nativeFloat16Fma,
+            Float64ControlsWithFloat16 = float64Controls,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
         };

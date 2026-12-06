@@ -2121,6 +2121,8 @@ internal sealed partial class ShaderProgramCache
         var bufferInt64Atomics = _host.BufferInt64AtomicsEnabled;
         var robustBufferAccess2 = _host.RobustBufferAccess2Enabled;
         var nativeFloat16 = _host.NativeFloat16Conversions;
+        var float64Controls = _host.Float64ControlsWithFloat16;
+        var nativeFloat16Fma = _host.NativeFloat16FusedMultiplyAdd;
         var subgroupVotesAsBallots = _host.SubgroupVotesAsBallots;
         var nonUniformImages = _host.NonUniformSampledImageIndexingEnabled;
         var roundingModeRte = _host.ShaderRoundingModeRteFloat32Supported;
@@ -2137,7 +2139,8 @@ internal sealed partial class ShaderProgramCache
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
                 robustBufferAccess2: robustBufferAccess2, nativeFloat16Conversions: nativeFloat16, tessellationHull: tessellationHull,
                 maxComputeSharedMemoryBytes: _host.MaxComputeSharedMemoryBytes, subgroupVotesAsBallots: subgroupVotesAsBallots,
-                nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte);
+                nonUniformSampledImageIndexing: nonUniformImages, roundingModeRteFloat32: roundingModeRte,
+                float64ControlsWithFloat16: float64Controls, nativeFloat16FusedMultiplyAdd: nativeFloat16Fma);
             var translated = TranslationDiskCache.TryTranslate(compiler, request,
                 TranslationDiskCache.Key(key, userDataBase, specialization, pushDataCursor, request), out var compiled, out var error);
             return new DeferredTranslation(resources, layout, request, translated, compiled, error);
@@ -2471,6 +2474,8 @@ internal sealed partial class ShaderProgramCache
             ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            NativeFloat16FusedMultiplyAdd = host.NativeFloat16FusedMultiplyAdd,
+            Float64ControlsWithFloat16 = host.Float64ControlsWithFloat16,
             SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PackedParameterMask = options.PackedParameterMask,
@@ -2540,6 +2545,8 @@ internal sealed partial class ShaderProgramCache
             SupportsNonUniformSampledImageIndexing = host.NonUniformSampledImageIndexingEnabled,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            NativeFloat16FusedMultiplyAdd = host.NativeFloat16FusedMultiplyAdd,
+            Float64ControlsWithFloat16 = host.Float64ControlsWithFloat16,
             SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             RequiredVertexOutputCount = options.RequiredVertexOutputCount,
             PositionExportControl = info.Geometry.PositionExportControl,
@@ -2585,6 +2592,8 @@ internal sealed partial class ShaderProgramCache
             ShaderRoundingModeRteFloat32Supported = host.ShaderRoundingModeRteFloat32Supported,
             RobustBufferAccess2 = host.RobustBufferAccess2Enabled,
             NativeFloat16Conversions = host.NativeFloat16Conversions,
+            NativeFloat16FusedMultiplyAdd = host.NativeFloat16FusedMultiplyAdd,
+            Float64ControlsWithFloat16 = host.Float64ControlsWithFloat16,
             SubgroupVotesAsBallots = host.SubgroupVotesAsBallots,
             PixelOutputs = options.PixelOutputs,
             PixelDepthExportEnable = info.DepthExportEnable,
@@ -2634,7 +2643,7 @@ internal sealed partial class ShaderProgramCache
                     _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!), imageInt64Atomics, shaderDeviceClock,
                     bufferInt64Atomics, _host.RobustBufferAccess2Enabled, _host.NativeFloat16Conversions, options.TessellationHull,
                     _host.MaxComputeSharedMemoryBytes, _host.SubgroupVotesAsBallots, _host.NonUniformSampledImageIndexingEnabled,
-                    _host.ShaderRoundingModeRteFloat32Supported);
+                    _host.ShaderRoundingModeRteFloat32Supported, _host.Float64ControlsWithFloat16, _host.NativeFloat16FusedMultiplyAdd);
         }
     }
 
@@ -2666,7 +2675,8 @@ internal sealed partial class ShaderProgramCache
         bool imageInt64Atomics = false, bool shaderDeviceClock = false, bool bufferInt64Atomics = false,
         bool robustBufferAccess2 = false, bool nativeFloat16Conversions = false, Gen5TessellationHullInfo? tessellationHull = null,
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
-        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false) =>
+        bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool float64ControlsWithFloat16 = false,
+        bool nativeFloat16FusedMultiplyAdd = false) =>
         new(plan, resources, layout)
         {
             WaveSize = info.WaveSize,
@@ -2688,6 +2698,8 @@ internal sealed partial class ShaderProgramCache
             ShaderRoundingModeRteFloat32Supported = roundingModeRteFloat32,
             RobustBufferAccess2 = robustBufferAccess2,
             NativeFloat16Conversions = nativeFloat16Conversions,
+            NativeFloat16FusedMultiplyAdd = nativeFloat16FusedMultiplyAdd,
+            Float64ControlsWithFloat16 = float64ControlsWithFloat16,
             SubgroupVotesAsBallots = subgroupVotesAsBallots,
             ComputeSystemRegisters = systemRegisters,
             LocalDataShareDwords = info.LocalDataShareDwords,

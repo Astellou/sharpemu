@@ -597,6 +597,11 @@ public static partial class Gen5SpirvTranslator
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 16);
                     _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 16);
                     _module.AddExecutionMode(main, SpirvExecutionMode.SignedZeroInfNanPreserve, 16);
+                    if (_request.Float64ControlsWithFloat16)
+                    {
+                        _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 64);
+                        _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 64);
+                    }
                 }
                 if (_stage == Gen5SpirvStage.Pixel)
                 {

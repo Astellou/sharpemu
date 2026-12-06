@@ -56,6 +56,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool _robustBufferAccess2Enabled;
         internal bool _nullDescriptorEnabled;
         private bool _nativeFloat16Conversions;
+        private bool _float64ControlsWithFloat16;
+        private bool _nativeFloat16FusedMultiplyAdd;
         private bool _supportsPipelineBinaries;
         private uint _maxColorAttachments;
         private bool _storageImageMultisample;
@@ -795,12 +797,21 @@ internal static unsafe partial class VulkanVideoPresenter
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
             _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;
             // The 16-bit float controls of NativeFloat16Conversions, which must not need the same modes for 32 or 64 bits;
-            // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions.
-            _nativeFloat16Conversions = floatControls.ShaderRoundingModeRtefloat16 && floatControls.ShaderDenormPreserveFloat16 &&
+            // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions. A device that sets
+            // 16 and 64 bits together (32-bit-only independence) takes the same modes for 64 bits when it has them
+            // (Float64ControlsWithFloat16): there only the f16 fused multiply-add is native (NativeFloat16FusedMultiplyAdd),
+            // as an AMD driver's f16 multiply drops the sign of a zero product under those modes.
+            var float16Controls = floatControls.ShaderRoundingModeRtefloat16 && floatControls.ShaderDenormPreserveFloat16 &&
                 floatControls.ShaderSignedZeroInfNanPreserveFloat16 &&
-                floatControls.RoundingModeIndependence == ShaderFloatControlsIndependence.IndependenceAll &&
-                floatControls.DenormBehaviorIndependence == ShaderFloatControlsIndependence.IndependenceAll &&
                 Environment.GetEnvironmentVariable("SHARPEMU_NATIVE_FLOAT16") != "0";
+            var float16ControlsAlone = floatControls.RoundingModeIndependence == ShaderFloatControlsIndependence.IndependenceAll &&
+                floatControls.DenormBehaviorIndependence == ShaderFloatControlsIndependence.IndependenceAll;
+            _nativeFloat16Conversions = float16Controls && float16ControlsAlone;
+            _float64ControlsWithFloat16 = float16Controls && !float16ControlsAlone &&
+                floatControls.RoundingModeIndependence != ShaderFloatControlsIndependence.IndependenceNone &&
+                floatControls.DenormBehaviorIndependence != ShaderFloatControlsIndependence.IndependenceNone &&
+                floatControls.ShaderRoundingModeRtefloat64 && floatControls.ShaderDenormPreserveFloat64;
+            _nativeFloat16FusedMultiplyAdd = _nativeFloat16Conversions || _float64ControlsWithFloat16;
             if (pushDescriptorProperties.PNext != null)
             {
                 var ignoreMeshGranularity = _physicalDeviceVendorId == AmdVendorId;
@@ -1350,7 +1361,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var supportsSharedInt64Atomics = vulkan12Features.ShaderSharedInt64Atomics;
             var supportsBufferInt64Atomics = vulkan12Features.ShaderBufferInt64Atomics;
             _nativeFloat16Conversions &= vulkan12Features.ShaderFloat16;
-            Console.Error.WriteLine($"[LOADER][INFO] Vulkan native f16 conversions: {(_nativeFloat16Conversions ? "on" : "off")}");
+            _nativeFloat16FusedMultiplyAdd &= vulkan12Features.ShaderFloat16;
+            _float64ControlsWithFloat16 &= _nativeFloat16FusedMultiplyAdd;
+            Console.Error.WriteLine($"[LOADER][INFO] Vulkan native f16 conversions: {(_nativeFloat16Conversions ? "on" : "off")}, " +
+                $"fused multiply-add: {(_nativeFloat16FusedMultiplyAdd ? "on" : "off")}");
             _supportsShaderLayer = vulkan12Features.ShaderOutputLayer;
             _supportsShaderViewportIndex = vulkan12Features.ShaderOutputViewportIndex;
             _supportsSamplerFilterMinmax = vulkan12Features.SamplerFilterMinmax;
@@ -1563,7 +1577,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     BufferDeviceAddress = true,
                     ShaderSharedInt64Atomics = supportsSharedInt64Atomics,
                     ShaderBufferInt64Atomics = supportsBufferInt64Atomics,
-                    ShaderFloat16 = _nativeFloat16Conversions,
+                    ShaderFloat16 = _nativeFloat16FusedMultiplyAdd,
                     ShaderOutputLayer = _supportsShaderLayer,
                     ShaderOutputViewportIndex = _supportsShaderViewportIndex,
                     SamplerFilterMinmax = _supportsSamplerFilterMinmax,

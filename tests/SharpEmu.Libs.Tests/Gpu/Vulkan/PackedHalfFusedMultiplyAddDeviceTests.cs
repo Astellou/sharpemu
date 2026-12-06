@@ -15,7 +15,8 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 // The f16 fused multiply-adds (V_PK_FMA_F16 with its op_sel, negate and clamp modifiers, V_PK_FMAC_F16 and V_FMA_F16) over
 // every ordered triple of a value set, against a reference that rounds the exact result once: the operands are integers in
 // units of 2^-24, so a * b + c is an integer in units of 2^-48, rounded to nearest even at the f16 grid. A NaN result
-// matches any NaN.
+// matches any NaN. Each runs in the f32 form and, where the device has it, with V_PK_FMA_F16 as the native f16 fused multiply-add
+// (NativeFloat16FusedMultiplyAdd).
 public sealed class PackedHalfFusedMultiplyAddDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     private const uint Lanes = 1024;
@@ -31,23 +32,32 @@ public sealed class PackedHalfFusedMultiplyAddDeviceTests(HeadlessVulkanFixture 
     ];
 
     // Every ordered triple of the value set: signed zeros, subnormals, the normal range edges, Inf and NaN.
-    [Fact]
-    public void FusedMultiplyAddsOfEdgeValuesRoundOnce() =>
-        Check([.. from a in Halves from b in Halves from c in Halves select (a, b, c)]);
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FusedMultiplyAddsOfEdgeValuesRoundOnce(bool native) =>
+        Check([.. from a in Halves from b in Halves from c in Halves select (a, b, c)], native);
 
     // 2^20 triples of random halves.
-    [Fact]
-    public void FusedMultiplyAddsOfRandomValuesRoundOnce()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FusedMultiplyAddsOfRandomValuesRoundOnce(bool native)
     {
         var random = new System.Random(0x5EED);
         Check([.. Enumerable.Range(0, 1 << 20).Select(_ =>
-            ((ushort)random.Next(0x10000), (ushort)random.Next(0x10000), (ushort)random.Next(0x10000)))]);
+            ((ushort)random.Next(0x10000), (ushort)random.Next(0x10000), (ushort)random.Next(0x10000)))], native);
     }
 
-    private void Check((ushort A, ushort B, ushort C)[] triples)
+    private void Check((ushort A, ushort B, ushort C)[] triples, bool native)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
+        if (native && !vulkan!.NativeFloat16FusedMultiplyAdd)
+        {
+            Assert.False(GatePrerequisites.DeviceRequired, "The device lacks shaderFloat16 or the 16-bit float controls.");
+            return;
+        }
 
         // v1 = the invocation's row (its work group in s9); v8, v9, v10 = a, b, c; v20 = (a, b), v21 = (b, c), v22 = (c, a) as (low, high) halves.
         var program = Program(Numbered(
@@ -83,7 +93,7 @@ public sealed class PackedHalfFusedMultiplyAddDeviceTests(HeadlessVulkanFixture 
             row++;
         }
 
-        var result = Run(vulkan!, program, rows);
+        var result = Run(vulkan!, program, rows, native);
         var failures = new List<string>();
         var wrong = 0;
         row = 0;
@@ -188,16 +198,44 @@ public sealed class PackedHalfFusedMultiplyAddDeviceTests(HeadlessVulkanFixture 
         return (ushort)(biased >= 31 ? sign | 0x7C00 : sign | (biased << 10) | ((int)quotient - 1024));
     }
 
-    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows)
+    private static int FunctionCalls(byte[] spirv)
+    {
+        const uint functionCall = 57;
+        var count = 0;
+        for (var offset = 20; offset < spirv.Length;)
+        {
+            var word = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
+            if ((word & 0xFFFF) == functionCall) count++;
+            offset += (int)(word >> 16) * 4;
+        }
+
+        return count;
+    }
+
+    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool native)
     {
         using var harness = new ImageTestHarness(vulkan);
-        var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
-        var request = new ShaderCompileRequest(plan, resources, layout)
+        ShaderCompileRequest Request(bool nativeHalves)
         {
-            LocalSizeX = Lanes, WaveSize = 32,
-            ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
-        };
+            var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
+            return new ShaderCompileRequest(plan, resources, layout)
+            {
+                LocalSizeX = Lanes, WaveSize = 32, NativeFloat16FusedMultiplyAdd = nativeHalves,
+                ShaderSignedZeroInfNanPreserveFloat32Supported = nativeHalves,
+                Float64ControlsWithFloat16 = nativeHalves && vulkan.Float64ControlsWithFloat16,
+                ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
+            };
+        }
+
+        var request = Request(native);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        if (native)
+        {
+            // The three V_PK_FMA_F16 are native ops: each lane of the f32 form calls the outlined fused multiply-add.
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(false), out var emulated, out error), error);
+            Assert.Equal(FunctionCalls(emulated.Spirv) - 6, FunctionCalls(shader.Spirv));
+        }
+
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var buffer = runner.CreateBuffer(rows);
         var registers = new uint[256];

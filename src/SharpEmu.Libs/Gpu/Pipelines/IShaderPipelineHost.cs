@@ -133,6 +133,12 @@ internal interface IShaderPipelineHost
     // The device was created with shaderFloat16 and converts f16 exactly under float controls (NativeFloat16Conversions).
     bool NativeFloat16Conversions => false;
 
+    // ShaderCompileRequest.NativeFloat16FusedMultiplyAdd.
+    bool NativeFloat16FusedMultiplyAdd => false;
+
+    // The 16-bit float controls are set with the 64-bit ones (ShaderCompileRequest.Float64ControlsWithFloat16).
+    bool Float64ControlsWithFloat16 => false;
+
     // Wave-wide tests compile as ballot compares instead of subgroup votes (ShaderCompileRequest.SubgroupVotesAsBallots).
     bool SubgroupVotesAsBallots => false;
     bool ExecGuardElisionEnabled => true;

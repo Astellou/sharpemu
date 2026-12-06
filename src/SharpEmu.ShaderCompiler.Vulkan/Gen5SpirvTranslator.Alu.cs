@@ -2892,16 +2892,25 @@ public static partial class Gen5SpirvTranslator
                 bits));
         }
 
-        // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources; V_PK_FMA_F16 keeps its f32 form. A NaN
-        // lane becomes 0x7E00 with its sign, as the narrowing of the lane makes it.
+        // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources. V_PK_FMA_F16 is the f16 fused multiply-add,
+        // one rounding per lane as the round-to-odd f32 form gives it; its clamp after that rounding gives the same bits as
+        // the f32 form's clamp before the narrowing (see EmitPackedF16Lane). A NaN lane becomes 0x7E00 with its sign, as the
+        // narrowing of the lane makes it.
         private bool TryEmitNativePackedF16(Gen5ShaderInstruction instruction, Gen5Vop3pControl control, out uint result)
         {
             result = 0;
-            if (!_request.NativeFloat16Conversions || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
-                instruction.Opcode == "VPkFmaF16" ||
+            var native = _request.NativeFloat16Conversions ||
+                (instruction.Opcode == "VPkFmaF16" && _request.NativeFloat16FusedMultiplyAdd);
+            if (!native || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
                 (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
                 !TryGetNativeHalfPair(instruction, control, 0, out var left) ||
                 !TryGetNativeHalfPair(instruction, control, 1, out var right))
+            {
+                return false;
+            }
+
+            var addend = 0u;
+            if (instruction.Opcode == "VPkFmaF16" && !TryGetNativeHalfPair(instruction, control, 2, out addend))
             {
                 return false;
             }
@@ -2911,6 +2920,7 @@ public static partial class Gen5SpirvTranslator
             {
                 "VPkAddF16" => _module.AddInstruction(SpirvOp.FAdd, _half2Type, left, right),
                 "VPkMulF16" => _module.AddInstruction(SpirvOp.FMul, _half2Type, left, right),
+                "VPkFmaF16" => Ext(50, _half2Type, left, right, addend),
                 _ => EmitPackedF16MinMax(left, right, instruction.Opcode == "VPkMaxF16", _half2Type, bool2),
             };
             if (control.Clamp)

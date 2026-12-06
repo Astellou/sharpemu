@@ -408,6 +408,14 @@ public sealed class ShaderCompileRequest
     // denormals and kept signed zero, infinity and NaN, so an f16 value widens and narrows with OpFConvert as the guest
     // converts it.
     public bool NativeFloat16Conversions { get; init; }
+
+    // The device has 16-bit floats and the 16-bit float controls of NativeFloat16Conversions, and its f16 fused multiply-add
+    // rounds once as V_PK_FMA_F16 does, whether or not its other f16 arithmetic keeps the guest's bits.
+    public bool NativeFloat16FusedMultiplyAdd { get; init; }
+
+    // The device sets 16-bit and 64-bit float controls together (an independence of 32-bit only), so the modes declared for
+    // 16 bits are declared for 64 bits too, as the guest keeps f64 denormals.
+    public bool Float64ControlsWithFloat16 { get; init; }
     public Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
 
     public IReadOnlyList<Gen5PixelOutputBinding> PixelOutputs { get; init; } = [];

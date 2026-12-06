@@ -809,6 +809,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
+            public bool NativeFloat16FusedMultiplyAdd => _inner.NativeFloat16FusedMultiplyAdd;
+            public bool Float64ControlsWithFloat16 => _inner.Float64ControlsWithFloat16;
             public bool SubgroupVotesAsBallots => _inner.SubgroupVotesAsBallots;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;
