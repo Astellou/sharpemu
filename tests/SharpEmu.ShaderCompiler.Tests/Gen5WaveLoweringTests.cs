@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Text;
+using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
@@ -265,6 +266,35 @@ public sealed class Gen5WaveLoweringTests
         Assert.True(
             module.Count(SpirvOp.GroupNonUniformBroadcast) > 0 || module.Count(SpirvOp.GroupNonUniformShuffle) > 0 ||
             module.Count(SpirvOp.Store) > 0);
+    }
+
+    // A lane-local pixel invocation is the only lane of its masks, at bit 0. Whole quad mode must keep it
+    // there: spreading it to 0xF leaves three lanes a waterfall loop over EXEC can never clear.
+    [Fact]
+    public void LaneLocalWholeQuadModeKeepsOnlyTheInvocationLane()
+    {
+        var program = Program(
+            Sop1(0, "SWqmB64", 126, Gen5Operand.Scalar(126)),
+            EndProgram(4));
+        var (plan, resources, layout) = Prepare(program, ShaderStage.Pixel);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            EnableGraphicsSubgroupOperations = false,
+            PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var module = Parse(shader.Spirv);
+        var names = module.Instructions.Where(i => i.Op == SpirvOp.Name).ToList();
+        var exec = names[module.Names.ToList().IndexOf("s126")].Operands[0];
+        var constants = module.Instructions
+            .Where(i => i.Op == SpirvOp.Constant && i.Operands.Length == 3)
+            .ToDictionary(i => i.Operands[1], i => i.Operands[2]);
+        var stored = module.Instructions
+            .Where(i => i.Op == SpirvOp.Store && i.Operands[0] == exec && constants.ContainsKey(i.Operands[1]))
+            .Select(i => constants[i.Operands[1]])
+            .ToList();
+        Assert.NotEmpty(stored);
+        Assert.All(stored, value => Assert.True(value <= 1, $"EXEC holds lanes beyond the invocation: 0x{value:X}"));
     }
 
     // A partial wave starts with EXEC holding only the lanes inside the thread count: a waterfall loop

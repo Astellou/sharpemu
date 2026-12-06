@@ -3716,11 +3716,14 @@ public static partial class Gen5SpirvTranslator
                                     ShiftRightLogical(left, UInt(2)),
                                     ShiftRightLogical(left, UInt(3))))),
                         UInt(0x1111_1111));
-                    result = _module.AddInstruction(
-                        SpirvOp.IMul,
-                        _uintType,
-                        quadAny,
-                        UInt(0xF));
+                    // A lane-local invocation keeps only its own bit, as in SWqmB64.
+                    result = _subgroupInvocationIdInput == 0
+                        ? BitwiseAnd(quadAny, UInt(1))
+                        : _module.AddInstruction(
+                            SpirvOp.IMul,
+                            _uintType,
+                            quadAny,
+                            UInt(0xF));
                     StoreS(destination, result);
                     Store(_scc, IsNotZero(result));
                     return true;
@@ -4594,11 +4597,15 @@ public static partial class Gen5SpirvTranslator
                     _ulongType,
                     quadAny,
                     _module.Constant64(_ulongType, 0x1111_1111_1111_1111UL));
-                value = _module.AddInstruction(
-                    SpirvOp.IMul,
-                    _ulongType,
-                    quadAny,
-                    _module.Constant64(_ulongType, 0xFUL));
+                // A lane-local invocation is the only lane of its mask, at bit 0: spreading its quad bit would
+                // add three lanes that never clear their bits, and a waterfall loop over EXEC would spin on them.
+                value = _subgroupInvocationIdInput == 0
+                    ? _module.AddInstruction(SpirvOp.BitwiseAnd, _ulongType, quadAny, _module.Constant64(_ulongType, 1))
+                    : _module.AddInstruction(
+                        SpirvOp.IMul,
+                        _ulongType,
+                        quadAny,
+                        _module.Constant64(_ulongType, 0xFUL));
             }
             else if (instruction.Opcode == "SNotB64")
             {
