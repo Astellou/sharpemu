@@ -136,6 +136,16 @@ public sealed partial class GuestImageCache
         return true;
     }
 
+    // Whether a lookup that found the image at generation, over the range of its request and the image, would find it again:
+    // no image a lookup there could find was created, removed or replaced since. Unlike TryTouchRemembered, the image is not
+    // touched: the caller does not use it.
+    internal bool LookupStillFinds(ResourceSlotIdentifier imageIdentifier, ulong generation, ulong begin, ulong end)
+    {
+        using var held = _lock.Hold();
+        return LookupUnchangedSince(generation, begin, end) &&
+               _slots.TryGet(imageIdentifier) is { Registered: true, Parked: false, DimensionTwinStale: false };
+    }
+
     internal readonly record struct RememberedTexture(ResourceSlotIdentifier Image, bool Ranged, ulong Begin, ulong End);
 
     internal bool TryTouchRememberedSet(ReadOnlySpan<RememberedTexture> textures, ref ulong generation)

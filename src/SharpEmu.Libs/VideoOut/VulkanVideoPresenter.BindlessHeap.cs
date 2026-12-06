@@ -38,7 +38,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
     // Heap record resolutions per report window ([PERF][SLICES] heap=): elements shaders marked for the first time, records that
     // resolved to a view, and why the others read null (texture memory unmapped, T# rejected, no valid range, no view of
-    // the slot's class, a format the slot cannot hold). Unresolved records are looked at again on each revalidation.
+    // the slot's class, a format the slot cannot hold). Unresolved records are looked at again on each revalidation, except a
+    // rejected T# and a view of the wrong type whose lookup would find the same image (HeapEntry.Miss).
     internal static readonly SharpEmu.HLE.Diagnostics.ThreadCounter HeapMarked = new(), HeapResolved = new(), HeapUnbacked = new(), HeapRejected = new(),
         HeapInvalid = new(), HeapViewMismatch = new(), HeapUnsupported = new(), HeapWritten = new(), HeapWrittenDeferred = new();
 
@@ -204,7 +205,19 @@ internal static unsafe partial class VulkanVideoPresenter
             public int BackingGeneration;
             // A move of its image's backing reserved the descriptor its next write takes (TryReserveRewrite).
             public bool RewriteReserved;
+            // Why its words, while they stay the same, still resolve to no image: a rejected T# stays rejected, and a view of the
+            // wrong type holds while a lookup over MissRange would still find MissImage (GuestImageCache.LookupStillFinds).
+            public HeapMiss Miss;
+            public ResourceSlotIdentifier MissImage;
+            public ulong MissGeneration;
+            public SharpEmu.HLE.GpuMemory.GuestSpan MissRange;
+            // Words is replaced, never changed: the class of the array ClassWords names in the view ClassRegion names.
+            public uint[]? ClassWords;
+            public BindlessHeapViewTable.Region? ClassRegion;
+            public ImageNumericClass WordsClass;
         }
+
+        private enum HeapMiss : byte { None, Rejected, ViewMismatch }
 
         private bool _bindlessHeapSupported;
         // A descriptor can be used by a submitted command until its tick completes. The render thread allocates and
@@ -393,6 +406,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public uint[]? Records;
             public ulong ValidatedTick;
             public long ValidatedEpoch = -1;
+            // The guest frame of the last revalidation that compared every entry (RevalidateHeapRegion).
+            public long ValidatedFrame = -1;
             // The image cache's collection tick when a revalidation last touched the view's images.
             public ulong TouchedCollection = ulong.MaxValue;
         }
@@ -749,7 +764,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 else if (_heapRegionEntries.TryGetValue(region, out var entries) && (moved || tick - entries.ValidatedTick >= HeapRevalidationTicks ||
                              (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
                 {
-                    RevalidateHeapRegion(region, entries);
+                    if (!moved && ScanCoversRecords(region, entries, frame))
+                    {
+                        RetryHeapRegionMisses(entries);
+                    }
+                    else
+                    {
+                        RevalidateHeapRegion(region, entries);
+                    }
                 }
 
                 if (region is not null && !heap.Sampler)
@@ -1322,7 +1344,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // A T# that had no image when it was last looked at (its texture was not mapped) is looked at again.
             if (words.SequenceEqual(entry.Words) &&
                 (entry.Resolved || entry.Slot >= BindlessHeap.ImageKinds.Length ||
-                 HeapRecordClass(entry, words) == ImageNumericClass.Unsupported))
+                 HeapRecordClass(entry, words) == ImageNumericClass.Unsupported || KeepsHeapMiss(entry)))
             {
                 return false;
             }
@@ -1337,6 +1359,34 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // Whether the entry's words are of no image class its slot holds. Such words resolve only once they change, and in a
+        // view the frame scan covers (ScanCoversRecords) a change revalidates the entry, so a retry need not read them again.
+        private static bool HoldsUnsupportedWords(HeapEntry entry)
+        {
+            var words = entry.Words;
+            if (words.Length != 8)
+            {
+                return false;
+            }
+
+            if (!ReferenceEquals(entry.ClassWords, words) || !ReferenceEquals(entry.ClassRegion, entry.Region))
+            {
+                entry.WordsClass = HeapRecordClass(entry, words);
+                entry.ClassWords = words;
+                entry.ClassRegion = entry.Region;
+            }
+
+            return entry.WordsClass == ImageNumericClass.Unsupported;
+        }
+
+        // Whether the same words would miss again for the reason they last missed.
+        private bool KeepsHeapMiss(HeapEntry entry) => entry.Miss switch
+        {
+            HeapMiss.Rejected => true,
+            HeapMiss.ViewMismatch => _imageCache.LookupStillFinds(entry.MissImage, entry.MissGeneration, entry.MissRange.Address, entry.MissRange.End),
+            _ => false,
+        };
+
         // The presenter's side of VisitHeapRuns, over the entries of one heap view in record order: the view's
         // descriptors are its heap's records, a stride apart.
         private readonly struct HeapRunVisitor(Presenter owner, HeapEntry[] order, BindlessHeapViewTable.Region region) : IHeapRunVisitor
@@ -1350,11 +1400,47 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool Visit(int position, ReadOnlySpan<uint> words) => owner.RevalidateHeapEntry(order[position], words);
         }
 
+        // Whether the image view's frame scan (ScanWrittenRecords) finds every record rewritten since its entries were last
+        // compared: the scan compares the whole view with its last words at each new memory epoch and revalidates the held
+        // entries whose words changed. That needs the scan's words to be of this view, the entries compared in full once this
+        // frame (a record rewritten and written back between the scan's words and an entry's would compare unchanged), and
+        // their images touched in this collection tick.
+        private bool ScanCoversRecords(BindlessHeapViewTable.Region region, HeapRegionEntries entries, long frame) =>
+            !region.Heap.Sampler && entries.ValidatedFrame == frame && entries.TouchedCollection == _imageCache.CollectionTick &&
+            _heapRecordScans is { } scans && scans.TryGetValue(region, out var scan) && scan.Words.Length != 0 &&
+            scan.Heap == region.Heap && scan.View == region.View;
+
+        // Between full compares of a view the scan covers, the entries whose words had no image are looked at again: a
+        // texture whose memory is mapped since resolves at the same interval as before.
+        private void RetryHeapRegionMisses(HeapRegionEntries entries)
+        {
+            entries.ValidatedTick = _scheduler.CurrentTick;
+            entries.ValidatedEpoch = _heapMemoryEpoch;
+            var order = entries.Snapshot ??= [.. entries.Order];
+            Span<uint> scratch = stackalloc uint[8];
+            _heapRevalidationTouches = false;
+            try
+            {
+                foreach (var entry in order)
+                {
+                    if (!entry.Resolved && entry.Slot < BindlessHeap.ImageKinds.Length && !KeepsHeapMiss(entry) && !HoldsUnsupportedWords(entry))
+                    {
+                        RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+                    }
+                }
+            }
+            finally
+            {
+                _heapRevalidationTouches = true;
+            }
+        }
+
         // The entries of one view, in record order, compared with words read in runs (HeapRecordRunEnd).
         private void RevalidateHeapRegion(BindlessHeapViewTable.Region region, HeapRegionEntries entries)
         {
             entries.ValidatedTick = _scheduler.CurrentTick;
             entries.ValidatedEpoch = _heapMemoryEpoch;
+            entries.ValidatedFrame = Volatile.Read(ref _guestFlipVersionSequence);
             var collection = _imageCache.CollectionTick;
             var touches = entries.TouchedCollection != collection;
             entries.TouchedCollection = collection;
@@ -1504,6 +1590,7 @@ internal static unsafe partial class VulkanVideoPresenter
             catch (TextureDescriptorRejectedException)
             {
                 HeapRejected.Increment();
+                entry.Miss = HeapMiss.Rejected;
                 return default;
             }
 
@@ -1546,6 +1633,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 (BindlessHeap.ImageClasses[entry.Slot].Compare && !IsDepthViewFormat(viewDescription.Format)))
             {
                 HeapViewMismatch.Increment();
+                entry.Miss = HeapMiss.ViewMismatch;
+                entry.MissImage = identifier;
+                entry.MissGeneration = _imageCache.LookupGeneration;
+                entry.MissRange = _imageCache.RememberedRange(identifier, resolution.Request);
                 return default;
             }
 
@@ -1581,6 +1672,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.ImageIdentifier = default;
             entry.Request = default;
             entry.Resolved = false;
+            entry.Miss = HeapMiss.None;
             return image;
         }
 

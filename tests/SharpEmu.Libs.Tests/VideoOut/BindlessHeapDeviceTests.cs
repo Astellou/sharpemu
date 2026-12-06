@@ -477,6 +477,50 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // A depth-compare element whose record holds a color texture gets no view. Revalidation does not look the same words up
+    // again while the lookup would still find the same image; once that image is gone, it does.
+    [Fact]
+    public void AViewOfTheWrongTypeIsLookedUpAgainOnlyWhenItsImageChanges()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var texture = harness.MapBacked(0x10000, access);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                harness.Write(tableAddress, MemoryMarshal.AsBytes(
+                    RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+                var region = presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Acquire(new(false, tableAddress, 1, 32),
+                    harness.Scheduler.CurrentTick, harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                var compareSlot = Array.FindIndex(BindlessHeap.ImageClasses, static heapClass =>
+                    heapClass is { Dimension: ImageDimension.Dim2D, Cube: false, Compare: true });
+                var mismatches = VulkanVideoPresenter.HeapViewMismatch.Total;
+                var entry = presenter.InvokeMethod("AddHeapEntry", compareSlot, 0u, region, false)!;
+                Assert.Equal(mismatches + 1, VulkanVideoPresenter.HeapViewMismatch.Total);
+                var entries = presenter.GetField<System.Collections.IDictionary>("_heapRegionEntries")[region];
+                void Revalidate() => presenter.InvokeMethod("RevalidateHeapRegion", region, entries);
+
+                Revalidate();
+                Assert.Equal(mismatches + 1, VulkanVideoPresenter.HeapViewMismatch.Total);
+                var image = (ResourceSlotIdentifier)entry.GetType().GetField("MissImage")!.GetValue(entry)!;
+                presenter.GetField<GuestImageCache>("_imageCache").DeleteImageForTest(image);
+                Revalidate();
+                Assert.Equal(mismatches + 2, VulkanVideoPresenter.HeapViewMismatch.Total);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     [Theory]
     [InlineData("release images")]
     [InlineData("release samplers")]
