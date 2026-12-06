@@ -49,7 +49,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly ICpuMemory _guest;
     private readonly BdaFaultProcessor _faults;
     private readonly GpuBuffer _gds;
-    private readonly Lazy<GpuBuffer> _imageAtomicLocks;
     private readonly SparseAddressTable? _sparseTable;
     private readonly GpuBuffer _bdaPageTable;
     private GpuBuffer? _bdaFallback;
@@ -105,14 +104,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _guest = guest;
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
-        _imageAtomicLocks = new(() =>
-        {
-            // Host initialization is visible on the first submission. Worker recordings can share this allocation.
-            var buffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, 4096 * sizeof(uint));
-            buffer.Mapped.Clear();
-            buffer.Flush(0, buffer.Size);
-            return buffer;
-        });
         _sparseTable = SparseAddressTable.TryCreate(device, scheduler);
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
@@ -157,8 +148,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public void ApplyPendingGpuProtections() => _tracker.ApplyPendingGpuProtections();
 
     public GpuBuffer GdsBuffer => _gds;
-
-    public GpuBuffer ImageAtomicLocks => _imageAtomicLocks.Value;
 
     public GpuBuffer BdaPageTableBuffer => _bdaPageTable;
 
@@ -2067,7 +2056,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         else _sparseTable.Dispose();
         _bdaFallback?.Dispose();
         _bdaFallbackAddress?.Dispose();
-        if (_imageAtomicLocks.IsValueCreated) _imageAtomicLocks.Value.Dispose();
         _gds.Dispose();
         _faults.Dispose();
     }

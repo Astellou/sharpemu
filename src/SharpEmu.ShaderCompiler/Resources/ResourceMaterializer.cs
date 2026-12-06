@@ -2124,18 +2124,11 @@ public static partial class ResourceMaterializer
             // MIMG op 0x1D-0x1F) are lowered as a compare-and-swap loop on the
             // raw bit pattern (Gen5SpirvTranslator) and legitimately target a
             // 32-bit float-format UAV instead - null only formats that are
-            // neither. Either way the storage view is R32_UINT, which needs a
-            // 32-bit texel. An atomic on two data dwords works on a 64-bit texel,
-            // which the 32_32 formats hold. An integer atomic on a direct R8_UINT
-            // image is a byte read-modify-write through its storage view instead;
-            // that lowering has no float atomics.
-            var byteAtomic = baseImage.Atomic && !baseImage.Atomic64 && !baseImage.FloatAtomic &&
-                format == GuestImageFormat.Format8Uint &&
-                index < info.Images.Count && image.IndirectRoot == DescriptorConstants.NoIndex &&
-                plan.DescriptorSources[(int)baseImage.Source].IndirectImage is null;
+            // neither. An atomic on two data dwords works on a 64-bit texel,
+            // which the 32_32 formats hold.
             if (baseImage.Atomic64
                 ? !GuestImageFormat.IsAtomic64Format(format)
-                : baseImage.Atomic && !byteAtomic && format is not (GuestImageFormat.Format32Uint or GuestImageFormat.Format32Sint) &&
+                : baseImage.Atomic && format is not (GuestImageFormat.Format32Uint or GuestImageFormat.Format32Sint) &&
                     (GuestImageFormat.SampledNumericClass(format) != ImageNumericClass.Float || !GuestImageFormat.Is32BitTexel(format)))
             {
                 ReportNulledAtomicFormat(format, baseImage.Atomic64);
@@ -2154,7 +2147,7 @@ public static partial class ResourceMaterializer
             {
                 MipStatistics = recordPixelMipStatistics && !storage && (descriptor[5] & ResourceSnapshot.MipStatisticsEnableWordMask) != 0,
             };
-            var conversionFormat = byteAtomic || (storage && !baseImage.Atomic && GuestImageFormat.IsPacked16Unorm(format))
+            var conversionFormat = storage && !baseImage.Atomic && GuestImageFormat.IsPacked16Unorm(format)
                 ? format
                 : ImageConversionFormat(format);
             // A storage image with no conversion format takes its select from shader data (RuntimeImageSwizzle), so the
@@ -2659,8 +2652,6 @@ public static partial class ResourceMaterializer
             image.Dimension = specialized.Dimension;
             image.MipCount = specialized.MipCount;
             image.ConversionFormat = specialized.ConversionFormat;
-            // A byte RMW uses an ordinary unsigned storage view. Native image atomics require R32ui or R64ui.
-            if (image.ConversionFormat == GuestImageFormat.Format8Uint) image.Atomic = false;
             image.ShaderSwizzle = specialized.ShaderSwizzle;
             image.IndirectRoot = specialized.IndirectRoot;
             image.IndirectMappingOffset = specialized.IndirectMappingOffset;

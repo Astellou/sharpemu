@@ -60,7 +60,6 @@ public readonly record struct StableImageDescriptorLimits(
             else storage += image.MipCount;
         }
         var buffers = (ulong)specialization.Buffers.Count + 7; // table, shader data, GDS, address helpers and mip statistics
-        if (specialization.Images.Any(image => image.ConversionFormat == GuestImageFormat.Format8Uint)) buffers++;
         var samplers = (ulong)info.Samplers.Count * 4;
         return sampled <= SampledImages && storage <= StorageImages && samplers <= Samplers &&
             buffers <= StorageBuffers && sampled + storage + buffers <= Resources;
