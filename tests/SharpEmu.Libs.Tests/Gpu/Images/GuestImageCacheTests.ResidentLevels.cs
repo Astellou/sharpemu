@@ -78,17 +78,19 @@ public sealed partial class GuestImageCacheTests
         var secondImage = harness.Image(b);
         secondImage.HeapChanged = static _ => { };
         var initial = firstImage.Backing.AllocationSize + secondImage.Backing.AllocationSize;
-        var handles = new HashSet<ulong> { firstImage.Backing.Memory.Handle, secondImage.Backing.Memory.Handle };
+        var handles = new HashSet<(ulong, ulong)> { Allocation(firstImage), Allocation(secondImage) };
         using var budget = DxgiLocalBudget.Open(harness.Vulkan.Vk, harness.Vulkan.Physical);
         var startingUsage = budget?.Read().Usage;
         long peakDelta = 0;
         var live = harness.Images.ImageCount;
         ulong added = 0;
+        // Small streamed textures share slab chunks: an allocation is a memory and an offset in it.
+        static (ulong, ulong) Allocation(CachedImage image) => (image.Backing.Memory.Handle, image.Backing.Slab?.Offset ?? 0);
         void Resolve(ulong location, ref CachedImage held)
         {
             var request = Texture(location);
             var next = harness.Image(harness.Acquire(ref request));
-            handles.Add(next.Backing.Memory.Handle);
+            handles.Add(Allocation(next));
             if (startingUsage is { } start)
                 peakDelta = Math.Max(peakDelta, (long)budget!.Read().Usage - (long)start);
             if (ReferenceEquals(next, held)) return;
@@ -109,7 +111,7 @@ public sealed partial class GuestImageCacheTests
                 Resolve(address, ref firstImage);
                 Resolve(address + stride, ref secondImage);
             }
-            var measurement = $"58 resolves, initial backing={initial}, replacement backing={added}, distinct memory handles={handles.Count}, " +
+            var measurement = $"58 resolves, initial backing={initial}, replacement backing={added}, distinct allocations={handles.Count}, " +
                 $"DXGI starting usage={startingUsage}, peak local delta={peakDelta}.";
             Console.WriteLine(measurement);
             Assert.True(added == 0, measurement);

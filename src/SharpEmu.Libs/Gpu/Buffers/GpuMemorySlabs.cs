@@ -20,7 +20,9 @@ internal sealed unsafe class GpuMemorySlabs
 
     private readonly GpuDeviceInfo _device;
     private readonly object _gate = new();
-    private readonly Dictionary<(uint MemoryType, bool DeviceAddress), Pool> _pools = [];
+    // Images take their blocks from chunks of their own: optimal images and buffers in one allocation would have to keep
+    // bufferImageGranularity apart.
+    private readonly Dictionary<(uint MemoryType, bool DeviceAddress, bool Image), Pool> _pools = [];
     private readonly Dictionary<DeviceMemory, Chunk> _chunks = [];
     private readonly List<Block> _quarantine = [];
     private int _foreignReaders;
@@ -74,7 +76,7 @@ internal sealed unsafe class GpuMemorySlabs
     public static bool Fits(in MemoryRequirements requirements) =>
         requirements.Size <= MaxBlockSize && requirements.Alignment <= MaxBlockSize;
 
-    public bool TryAllocate(uint memoryType, bool deviceAddress, in MemoryRequirements requirements, out Block block)
+    public bool TryAllocate(uint memoryType, bool deviceAddress, in MemoryRequirements requirements, out Block block, bool image = false)
     {
         block = default;
         var blockSize = Math.Max(MinBlockSize, BitOperations.RoundUpToPowerOf2(Math.Max(requirements.Size, requirements.Alignment)));
@@ -88,10 +90,10 @@ internal sealed unsafe class GpuMemorySlabs
         {
             CollectReleased();
 
-            if (!_pools.TryGetValue((memoryType, deviceAddress), out var pool))
+            if (!_pools.TryGetValue((memoryType, deviceAddress, image), out var pool))
             {
                 pool = new Pool();
-                _pools.Add((memoryType, deviceAddress), pool);
+                _pools.Add((memoryType, deviceAddress, image), pool);
             }
 
             var bucket = pool.Buckets[sizeClass];

@@ -75,6 +75,8 @@ public sealed class ImageBacking
     public ImageAccessState State = ImageAccessState.Initial;
     public List<ImageAccessState>? SubresourceStates;
     public DeviceMemory Memory;
+    // Set when the image is bound to a block of a shared slab chunk (Memory) instead of an allocation of its own.
+    internal GpuMemorySlabs.Block? Slab;
     public ulong AllocationSize;
     internal uint MemoryHeap = uint.MaxValue;
     internal GpuResidency.Entry? Residency;
@@ -212,6 +214,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         // Device-local memory first. When it is exhausted, any other type the image allows: system memory the device reads
         // over the bus is slow but keeps the run going, as GpuBuffer.RankMemoryTypes does for buffers.
         var lastPass = deviceLocalOnly ? 1 : 0;
+        var slabCandidate = _cpuDirty && GuestPixelFormats.BlockCompressedBytes(Description.GuestFormat) != 0;
         for (var deviceLocalPass = 1; deviceLocalPass >= lastPass && allocated != Result.Success; deviceLocalPass--)
         {
             for (uint index = 0; index < device.MemoryTypeCount; index++)
@@ -224,6 +227,20 @@ public sealed unsafe partial class CachedImage : IDisposable
 
                 allocateInfo.MemoryTypeIndex = index;
                 allocationAttempted = true;
+                // Streamed textures are mostly small and come and go by the thousand: a dedicated vkAllocateMemory for
+                // each cost nearly all of the image creation time. A recycled block still holds another image's texels,
+                // so it only backs a block-compressed texture whose contents are uploaded from guest memory: such an image
+                // is never a render target, whose first use may read memory no upload wrote.
+                if (deviceLocal && slabCandidate && GpuMemorySlabs.Fits(requirements) &&
+                    device.Slabs.TryAllocate(index, deviceAddress: false, requirements, out var block, image: true))
+                {
+                    Backing.Slab = block;
+                    Backing.Memory = block.Memory;
+                    Backing.MemoryHeap = device.GetMemoryHeapIndex(index);
+                    allocated = Result.Success;
+                    break;
+                }
+
                 allocated = device.AllocateMemory(allocateInfo, out Backing.Memory, GpuResidency.Role.Texture);
                 if (allocated == Result.Success)
                 {
@@ -249,12 +266,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         var bindingResult = allocated == Result.Success
-            ? vk.BindImageMemory(device.Device, Backing.Handle, Backing.Memory, 0)
+            ? vk.BindImageMemory(device.Device, Backing.Handle, Backing.Memory, Backing.Slab?.Offset ?? 0)
             : allocated;
         if (bindingResult != Result.Success)
         {
             vk.DestroyImage(device.Device, Backing.Handle, null);
-            device.FreeMemory(Backing.Memory);
+            ReleaseMemory();
             Backing.Handle = default;
             Backing.Memory = default;
             reportAllocationFailure?.Invoke();
@@ -263,13 +280,28 @@ public sealed unsafe partial class CachedImage : IDisposable
                 bindingResult, requirements.Size, requirements.MemoryTypeBits);
         }
 
-        Backing.AllocationSize = requirements.Size;
+        Backing.AllocationSize = Backing.Slab?.Size ?? requirements.Size;
         Backing.Residency = device.Residency?.Find(Backing.Memory);
     }
 
-    internal void TouchResidency() => Backing.Residency?.Use(Uses.DepthTarget || (Description.IsDepth && IsGpuModified)
-        ? GpuResidency.Role.Depth : Uses.RenderTarget ? GpuResidency.Role.Color :
-        IsGpuModified ? GpuResidency.Role.WrittenImage : GpuResidency.Role.Texture);
+    private void ReleaseMemory()
+    {
+        if (Backing.Slab is { } slab)
+        {
+            _device.Slabs.Release(slab);
+            Backing.Slab = null;
+        }
+        else
+        {
+            _device.FreeMemory(Backing.Memory);
+        }
+    }
+
+
+    // A slab chunk is shared by many images, so its priority follows the chunk rather than one image's role.
+    internal void TouchResidency() => Backing.Residency?.Use(Backing.Slab.HasValue ? GpuResidency.Role.Slab :
+        Uses.DepthTarget || (Description.IsDepth && IsGpuModified) ? GpuResidency.Role.Depth :
+        Uses.RenderTarget ? GpuResidency.Role.Color : IsGpuModified ? GpuResidency.Role.WrittenImage : GpuResidency.Role.Texture);
 
     private static int _systemMemoryImageReports;
 
@@ -865,10 +897,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         Views.Clear();
         if (Backing.Exists)
         {
-            if (Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
+            // The pool frees the memory of the backings it drops, so a slab block never enters it.
+            if (Backing.InSystemMemory || Backing.Slab.HasValue || _pool is null ||
+                !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
             {
                 _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
-                _device.FreeMemory(Backing.Memory);
+                ReleaseMemory();
             }
 
             Backing.Handle = default;
@@ -882,6 +916,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     {
         (Backing.Handle, other.Backing.Handle) = (other.Backing.Handle, Backing.Handle);
         (Backing.Memory, other.Backing.Memory) = (other.Backing.Memory, Backing.Memory);
+        (Backing.Slab, other.Backing.Slab) = (other.Backing.Slab, Backing.Slab);
         (Backing.AllocationSize, other.Backing.AllocationSize) = (other.Backing.AllocationSize, Backing.AllocationSize);
         (Backing.MemoryHeap, other.Backing.MemoryHeap) = (other.Backing.MemoryHeap, Backing.MemoryHeap);
         (Backing.Residency, other.Backing.Residency) = (other.Backing.Residency, Backing.Residency);
