@@ -26,7 +26,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request)
         {
-            if (_worker)
+            // A conversion dispatch breaks the pass and reads its status back on the render thread.
+            if (_worker && !request.TaskLaunched)
             {
                 throw Serial("indirect mesh draw", resumable: true);
             }
@@ -75,6 +76,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // The task stage loads the arguments as dwords, as the command processor reads them.
             if ((request.ArgumentsAddress & 3) != 0)
                 throw SubmissionScheduler.Fatal($"A task-launched mesh draw's arguments are not dword aligned: 0x{request.ArgumentsAddress:X16}.");
+            if (_worker) return PrepareTaskLaunchedMeshDrawForSlice(request.ArgumentsAddress);
             var arguments = RetainMeshInput(request.ArgumentsAddress, 16);
             try
             {
@@ -101,11 +103,24 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // A worker obtains the arguments as a slice buffer use, as an indirect dispatch does: the join synchronizes and keeps
+        // that range for the submission. Arguments without a device address are read from host bytes while recording,
+        // which only the render thread does in guest order.
+        private TaskLaunchedMesh PrepareTaskLaunchedMeshDrawForSlice(ulong argumentsAddress)
+        {
+            var (buffer, offset) = ObtainBufferForSlice(argumentsAddress, 16, isWritten: false, isTexelBuffer: false);
+            if (!buffer.HasDeviceAddress) throw Serial("indirect mesh draw", resumable: true);
+            var draw = new TaskLaunchedMesh(this, null, argumentsAddress);
+            draw.SetAddress(buffer.DeviceAddress + offset);
+            return draw;
+        }
+
         // The task stage leaves out a draw over the device group limits and clamps a range past the vertices, as the
         // conversion does. It reports neither: the host never reads a word the GPU may still write, and the draw records
         // inside the rendering, where no barrier to the host can follow it (push words 2-3 stay 0). With meshtask listed
         // the conversion runs and reports them.
-        private sealed class TaskLaunchedMesh(RecordingHost owner, RetainedMeshInput arguments, ulong argumentsAddress)
+        // Without retained arguments (a worker's draw), the slice buffer use keeps them.
+        private sealed class TaskLaunchedMesh(RecordingHost owner, RetainedMeshInput? arguments, ulong argumentsAddress)
             : IIndirectMeshDraw
         {
             private readonly uint[] _words = new uint[SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount];
@@ -152,8 +167,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 owner._presenter._cmdDrawMeshTasks(command, 1, 1, 1);
                 _drawn = true;
                 // The arguments' buffer stays retained until the GPU has read them.
-                owner._scheduler.QueueCompletionAction(arguments.Dispose);
-                owner._presenter._occlusionQueries?.TraceDraw();
+                if (arguments is not null) owner._scheduler.QueueCompletionAction(arguments.Dispose);
+                if (!owner._worker) owner._presenter._occlusionQueries?.TraceDraw();
                 if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
                 owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.MeshDraw,
                     pipeline.Id, 1, 1, 1,
@@ -165,7 +180,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (_disposed) return;
                 _disposed = true;
-                if (!_drawn) arguments.Dispose();
+                if (!_drawn) arguments?.Dispose();
             }
 
             public override string ToString() => $"task-launched mesh draw arguments=0x{argumentsAddress:X16}";
