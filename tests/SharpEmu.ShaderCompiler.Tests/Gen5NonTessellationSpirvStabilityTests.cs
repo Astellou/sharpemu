@@ -18,16 +18,16 @@ public sealed class Gen5NonTessellationSpirvStabilityTests
     [InlineData("lds-readback", ShaderStage.Pixel, 64u, "37C2F843588B63EB")]
     [InlineData("lds-readback", ShaderStage.Pixel, 32u, "FBA897766E85B5FA")]
     [InlineData("lds-readback", ShaderStage.Compute, 64u, "3D731A1F1BC9F6A0")]
-    [InlineData("lds-readback", ShaderStage.Compute, 32u, "2D0F02D45D20526C")]
+    [InlineData("lds-readback", ShaderStage.Compute, 32u, "EE4B04DB82489184")]
     [InlineData("lds-staging-export", ShaderStage.Vertex, 64u, "BE08A4A73684E389")]
     [InlineData("lds-staging-export", ShaderStage.Vertex, 32u, "EE5C38C25315D90F")]
     [InlineData("lds-barrier", ShaderStage.Compute, 64u, "FFD7904E27D5566C")]
-    [InlineData("lds-barrier", ShaderStage.Compute, 32u, "5315B95DBA904C3A")]
+    [InlineData("lds-barrier", ShaderStage.Compute, 32u, "4F165EC73D70B75C")]
     [InlineData("divergent", ShaderStage.Vertex, 64u, "A374290762FE76BB")]
     [InlineData("divergent", ShaderStage.Pixel, 32u, "2EE885E2AADD1D5B")]
     [InlineData("divergent", ShaderStage.Compute, 64u, "7F942D6AEA3D8A4F")]
     [InlineData("image-load", ShaderStage.Pixel, 64u, "D093219EBDF3135D")]
-    [InlineData("image-load", ShaderStage.Compute, 32u, "C4882A0E0C6FC215")]
+    [InlineData("image-load", ShaderStage.Compute, 32u, "3B6CC2D287EB7B55")]
     public void SpirvIsUnchanged(string name, ShaderStage stage, uint waveSize, string expected)
     {
         var (plan, resources, layout) = Prepare(Programs[name](), stage);

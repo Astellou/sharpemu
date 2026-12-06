@@ -267,6 +267,20 @@ public sealed class Gen5WaveLoweringTests
             module.Count(SpirvOp.Store) > 0);
     }
 
+    // A partial wave starts with EXEC holding only the lanes inside the thread count: a waterfall loop
+    // under an EXEC that kept the lanes past it would wait forever for their bits to clear.
+    [Theory]
+    [InlineData(Lowering.Wave32)]
+    [InlineData(Lowering.NativeWave64)]
+    public void NativeLoweringsStartExecFromTheLanesInsideTheThreadCount(Lowering lowering)
+    {
+        var module = Compile(ReadFirstLaneProgram(), lowering);
+        var constantTrue = module.Instructions.Where(i => i.Op == SpirvOp.ConstantTrue).Select(i => i.Operands[1]).ToHashSet();
+        var ballots = module.Instructions.Where(i => i.Op == SpirvOp.GroupNonUniformBallot).ToList();
+        Assert.NotEmpty(ballots);
+        Assert.DoesNotContain(ballots, ballot => constantTrue.Contains(ballot.Operands[3]));
+    }
+
     [Theory]
     [InlineData(Lowering.Wave32)]
     [InlineData(Lowering.NativeWave64)]

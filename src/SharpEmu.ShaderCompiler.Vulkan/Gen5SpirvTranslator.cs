@@ -1577,6 +1577,13 @@ public static partial class Gen5SpirvTranslator
                     _waveLowering.StoreWaveMask(126, invocationInBounds);
                     _partialExecAtEntry = true;
                 }
+                else if (_stage == Gen5SpirvStage.Compute)
+                {
+                    // A partial wave starts with EXEC holding only the lanes that run. Lanes past the
+                    // thread count never execute, so a waterfall loop waiting for their EXEC bits
+                    // would spin until the loop guard.
+                    _waveLowering.StoreWaveMask(126, invocationInBounds);
+                }
 
                 if (_request.ComputeSystemRegisters is { } registers)
                 {
