@@ -345,4 +345,38 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
+
+    // A stencil record moves to the depth image that associates it last: deleting the former depth image keeps it, and
+    // deleting the current one deletes it with it.
+    [Fact]
+    public void StencilAssociation_FollowsTheDepthImageThatAssociatedItLast()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var stencil = new GuestSpan(address + 0x800, 4);
+        ResourceSlotIdentifier Depth(ulong depthAddress)
+        {
+            var depth = LinearRequest(depthAddress, 4, Format.D32SfloatS8Uint, GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1);
+            depth = AsDepthTarget(depth, Format.D32SfloatS8Uint);
+            depth.Description.Stencil = stencil;
+            depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            var identifier = harness.Find(ref depth);
+            harness.Worker.Run(() => harness.Images.AssociateStencilForTest(identifier, stencil));
+            return identifier;
+        }
+
+        var first = Depth(address + 0x10000);
+        var record = harness.ProxyAt(stencil.Address, stencil.Size);
+        Assert.Equal(first, harness.Image(record).DepthOwner);
+        var second = Depth(address + 0x11000);
+        Assert.Equal(record, harness.ProxyAt(stencil.Address, stencil.Size));
+        Assert.Equal(second, harness.Image(record).DepthOwner);
+
+        harness.Worker.Run(() => harness.Images.DeleteImageForTest(first));
+        Assert.True(harness.Images.Contains(record));
+        harness.Worker.Run(() => harness.Images.DeleteImageForTest(second));
+        Assert.False(harness.Images.Contains(record));
+        harness.Shutdown();
+    }
 }

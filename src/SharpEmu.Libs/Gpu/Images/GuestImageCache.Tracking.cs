@@ -97,17 +97,15 @@ public sealed partial class GuestImageCache
 
         if (!image.DepthOwner.IsValid)
         {
-            var associations = new List<ResourceSlotIdentifier>();
-            _slots.ForEach((candidate, associated) =>
+            _stencilAssociations.Remove(imageIdentifier, out var associations);
+            foreach (var association in associations ?? [])
             {
-                if (associated.DepthOwner == imageIdentifier)
+                // A record associated with another depth image since keeps that association.
+                if (_slots.TryGet(association) is not { } associated || associated.DepthOwner != imageIdentifier)
                 {
-                    associations.Add(candidate);
+                    continue;
                 }
-            });
-            foreach (var association in associations)
-            {
-                var associated = _slots[association];
+
                 ReportImageLifetime(associated, "delete-depth-association", deletion: true);
                 if (associated.IsGpuModified)
                 {
@@ -116,6 +114,10 @@ public sealed partial class GuestImageCache
 
                 DeleteImage(association);
             }
+        }
+        else
+        {
+            ForgetStencilAssociation(imageIdentifier, image.DepthOwner);
         }
 
         if (image.IsGpuModified)

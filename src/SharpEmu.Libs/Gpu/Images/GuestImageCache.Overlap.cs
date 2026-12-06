@@ -916,7 +916,40 @@ public sealed partial class GuestImageCache
             UnwatchImage(association);
         }
         record.HoldsSplitStencil = false;
-        record.AssociateDepth(depthImageIdentifier);
+        AssociateStencil(association, record, depthImageIdentifier);
         return association;
+    }
+
+    // The stencil records associated with each depth image, so deleting a depth image finds its records without visiting
+    // every image. A record leaves its depth image's list when it is deleted or associated with another depth image.
+    private readonly Dictionary<ResourceSlotIdentifier, List<ResourceSlotIdentifier>> _stencilAssociations = new();
+
+    private void AssociateStencil(ResourceSlotIdentifier recordIdentifier, CachedImage record, ResourceSlotIdentifier depthImageIdentifier)
+    {
+        if (record.DepthOwner == depthImageIdentifier)
+        {
+            return;
+        }
+
+        if (record.DepthOwner.IsValid)
+        {
+            ForgetStencilAssociation(recordIdentifier, record.DepthOwner);
+        }
+
+        record.AssociateDepth(depthImageIdentifier);
+        if (!_stencilAssociations.TryGetValue(depthImageIdentifier, out var records))
+        {
+            _stencilAssociations[depthImageIdentifier] = records = [];
+        }
+
+        records.Add(recordIdentifier);
+    }
+
+    private void ForgetStencilAssociation(ResourceSlotIdentifier recordIdentifier, ResourceSlotIdentifier depthImageIdentifier)
+    {
+        if (_stencilAssociations.TryGetValue(depthImageIdentifier, out var records) && records.Remove(recordIdentifier) && records.Count == 0)
+        {
+            _stencilAssociations.Remove(depthImageIdentifier);
+        }
     }
 }
