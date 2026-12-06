@@ -105,6 +105,10 @@ internal interface IShaderPipelineHost
 
     bool TableBlocks => false;
 
+    // The host binds the fault buffer and writes each buffer binding's guest base, so programs mark the pages their buffer
+    // stores write (BindingLayout.UsesBufferWriteMarks).
+    bool BufferWriteMarks => false;
+
     bool GraphicsSubgroupOperationsEnabled { get; }
 
     // The device supports shaderSharedInt64Atomics, so LDS 64-bit atomics can be

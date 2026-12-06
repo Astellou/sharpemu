@@ -99,6 +99,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.TryCopyImage(in ImageRequest source, in ImageRequest destination) =>
             _imageCache.TryCopyImage(source, destination);
         bool IShaderPipelineHost.TableBlocks => true;
+        bool IShaderPipelineHost.BufferWriteMarks => true;
 
         uint[] IShaderPipelineHost.NormalizeImageDescriptor(IShaderFrontend frontend, ReadOnlySpan<uint> words,
             ShaderStage stage, ulong shaderHash, string source)

@@ -1924,7 +1924,8 @@ internal static unsafe partial class VulkanVideoPresenter
             int slot,
             ResourceSlotIdentifier bufferIdentifier,
             ulong size,
-            out uint memoryOffset)
+            out uint memoryOffset,
+            bool marksWrittenPages = false)
         {
             memoryOffset = 0;
             var address = descriptor.Address;
@@ -1948,7 +1949,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"A storage buffer range or the device alignment is unsupported: buffer={slot} size=0x{size:X} alignment={alignment} hash=0x{program.Hash:X16}.");
             }
 
-            var (buffer, offset, available) = ObtainStorageBuffer(address, size, resource, bufferIdentifier, program.Hash);
+            var (buffer, offset, available) = ObtainStorageBuffer(address, size, resource, bufferIdentifier, program.Hash, marksWrittenPages);
             var bufferHandle = buffer.Handle;
             _presenter.TraceBufferParameter(program.Hash, slot, address, size, bufferHandle.Handle, offset, resource.Written);
             var alignedOffset = offset - offset % alignment;
@@ -1966,11 +1967,12 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ulong size, BufferResource resource,
-            ResourceSlotIdentifier bufferIdentifier, ulong programHash)
+            ResourceSlotIdentifier bufferIdentifier, ulong programHash, bool marksWrittenPages = false)
         {
             var obtained = _worker
                 ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written)
-                : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash) is var found
+                : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash,
+                    marksWrittenPages: marksWrittenPages) is var found
                     ? (found.Buffer, found.Offset, found.Buffer.Size - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
@@ -2221,10 +2223,18 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < views.Length; index++)
             {
                 var (descriptor, bufferIdentifier, mappedSize) = prepared.BufferSources[index];
-                views[index] = BindStorageBuffer(in descriptor, info.Buffers[index], program, index, bufferIdentifier, mappedSize, out var memoryOffset);
+                views[index] = BindStorageBuffer(in descriptor, info.Buffers[index], program, index, bufferIdentifier, mappedSize, out var memoryOffset,
+                    layout.UsesBufferWriteMarks);
                 var dword = layout.MemoryOffsetDword + (uint)index / 4;
                 var shift = ((uint)index % 4) * 8;
                 shaderData[dword] |= memoryOffset << (int)shift;
+                if (layout.UsesBufferWriteMarks)
+                {
+                    // The guest address of the view's first dword: the shader adds the adjustment back to its byte addresses.
+                    var guestBase = views[index].Buffer.Handle == NullStorageBuffer().Buffer.Handle ? 0 : descriptor.Address - memoryOffset;
+                    shaderData[layout.BufferWriteBasesDword + (uint)index * 2] = (uint)guestBase;
+                    shaderData[layout.BufferWriteBasesDword + (uint)index * 2 + 1] = (uint)(guestBase >> 32);
+                }
                 if (layout.UsesBufferLengths)
                     shaderData[layout.BufferLengthsDword + (uint)index] =
                         views[index].Buffer.Handle == NullStorageBuffer().Buffer.Handle

@@ -504,6 +504,13 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
+            if (request.Bindings.UsesBufferWriteMarks)
+            {
+                _bufferWrittenPage = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(uint.MaxValue));
+                _module.AddName(_bufferWrittenPage, "bufferWrittenPage");
+                _interfaces.Add(_bufferWrittenPage);
+            }
+
             foreach (var memoryIndex in request.IndirectKeyMemoryIndices)
             {
                 var scratch = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
@@ -1179,12 +1186,18 @@ public static partial class Gen5SpirvTranslator
         private uint _deviceAddressFaultPage;
         private uint _deviceAddressFirstFaultPage;
         private uint _deviceAddressWrittenPage;
+        private uint _bufferWrittenPage;
 
-        // A device-address store or atomic marks its page in the fault buffer's write bitmap, the half after the fault bitmap
-        // and before the trace records (BdaFaultProcessor's write scan): the buffer cache then holds the page's bytes as GPU
-        // data, downloads them before it drops the owner and keeps CPU uploads off them. An invocation does not mark the page
-        // it marked last again. A compact program marks through one shared function (EmitDeviceWriteMarkFunction), as its
-        // loads read through one: the mark's branches and atomic at every store are what compact access leaves out.
+        // The fault buffer holds three bitmaps of one size, then 32 words of trace records: the pages device-address loads
+        // faulted on, the pages device-address stores wrote, and the pages buffer-binding stores wrote.
+        private const uint DeviceWriteBitmap = 1;
+        private const uint BufferWriteBitmap = 2;
+
+        // A device-address store or atomic marks its page in the fault buffer's write bitmap, the one after the fault bitmap
+        // (BdaFaultProcessor's write scan): the buffer cache then holds the page's bytes as GPU data, downloads them before it
+        // drops the owner and keeps CPU uploads off them. An invocation does not mark the page it marked last again. A compact
+        // program marks through one shared function (EmitDeviceWriteMarkFunction), as its loads read through one: the mark's
+        // branches and atomic at every store are what compact access leaves out.
         private void MarkDeviceAddressWrite(uint address64)
         {
             if (_deviceAddressWrittenPage == 0 || _faultBuffer == 0) return;
@@ -1197,22 +1210,60 @@ public static partial class Gen5SpirvTranslator
             EmitDeviceWriteMark(address64);
         }
 
-        private void EmitDeviceWriteMark(uint address64)
+        // A store or atomic to a buffer binding marks its guest page in the buffer-write bitmap
+        // (BindingLayout.UsesBufferWriteMarks): the guest address of the binding's first dword is in shader data. An
+        // invocation does not mark the page it marked last again.
+        private void MarkBufferWrite(int binding, uint dwordAddress)
+        {
+            var layout = _request.Bindings;
+            if (!layout.UsesBufferWriteMarks || _faultBuffer == 0) return;
+            var dword = layout.BufferWriteBasesDword + (uint)binding * 2;
+            var guestBase = Pair64(LoadShaderDataDwordAtEntry(dword), LoadShaderDataDwordAtEntry(dword + 1));
+            EmitPageMark(IAdd64(guestBase, ShiftLeftLogical64(Widen(dwordAddress), ULong(2))), _bufferWrittenPage, BufferWriteBitmap);
+        }
+
+        private void EmitDeviceWriteMark(uint address64) => EmitPageMark(address64, _deviceAddressWrittenPage, DeviceWriteBitmap);
+
+        private void EmitPageMark(uint address64, uint lastPage, uint bitmap)
         {
             var page = Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, And64(address64, ULong(DeviceAddressMask)),
                 ULong(DeviceAddressPageBits)));
-            var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, Load(_uintType, _deviceAddressWrittenPage));
+            var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, Load(_uintType, lastPage));
             EmitConditional(fresh, () =>
             {
-                Store(_deviceAddressWrittenPage, page);
-                // Both bitmaps have the same size; the last 32 words are the trace records.
-                var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
-                var bitmapWords = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
-                var word = IAdd(bitmapWords, ShiftRightLogical(page, UInt(5)));
-                EmitConditional(IsBlockWordInRange(_faultBuffer, word), () =>
-                    _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
-                        ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                Store(lastPage, page);
+                void SetBit()
+                {
+                    var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
+                    var bitmapWords = _module.AddInstruction(SpirvOp.UDiv, _uintType, _module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(3));
+                    var word = IAdd(_module.AddInstruction(SpirvOp.IMul, _uintType, bitmapWords, UInt(bitmap)), ShiftRightLogical(page, UInt(5)));
+                    EmitConditional(IsBlockWordInRange(_faultBuffer, word), () =>
+                        _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
+                            ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                }
+
+                if (_stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh)
+                {
+                    EmitConditional(MarksPageForSubgroup(page), SetBit);
+                    return;
+                }
+
+                SetBit();
             });
+        }
+
+        // In compute and mesh programs, which always use subgroup operations, the active invocations marking the same page
+        // as the first active one leave the atomic to one of them: a wave whose stores fall in one page then marks it once
+        // instead of once per lane. Graphics stages keep one atomic per invocation, since a pixel helper invocation's
+        // atomic has no effect and could be the elected one.
+        private uint MarksPageForSubgroup(uint page)
+        {
+            _module.AddCapability(SpirvCapability.GroupNonUniform);
+            _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+            var first = _module.AddInstruction(SpirvOp.GroupNonUniformBroadcastFirst, _uintType, UInt(3), page);
+            var elected = _module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3));
+            return _module.AddInstruction(SpirvOp.LogicalOr, _boolType,
+                _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, first), elected);
         }
 
         private void FlushDeviceAddressFault()

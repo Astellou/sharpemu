@@ -492,6 +492,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     nativeFloat16Conversions: _nativeFloat16Conversions,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
+                    bufferWriteMarks: ((IShaderPipelineHost)this).BufferWriteMarks,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
@@ -800,6 +801,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool RuntimeCallRecordsSupported => _inner.RuntimeCallRecordsSupported;
             public bool CallMarksSupported => _inner.CallMarksSupported;
             public bool TableBlocks => _inner.TableBlocks;
+            public bool BufferWriteMarks => _inner.BufferWriteMarks;
             public bool GraphicsSubgroupOperationsEnabled => _inner.GraphicsSubgroupOperationsEnabled;
             public bool SharedInt64AtomicsEnabled => _inner.SharedInt64AtomicsEnabled;
             public bool BufferInt64AtomicsEnabled => _inner.BufferInt64AtomicsEnabled;

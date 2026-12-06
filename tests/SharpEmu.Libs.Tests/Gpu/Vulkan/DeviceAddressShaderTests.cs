@@ -1077,6 +1077,38 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(LaneSelectedBufferAddress_UsesBothHalvesAndChecksBounds));
     }
 
+    // Each of 64 invocations stores to GuestBase + lane * PageSize / 16: one wave's stores fall in four pages. Every page a
+    // store wrote is marked, whichever invocation sets its bit, and the page after them stays unmarked.
+    [Theory]
+    [InlineData(32u)]
+    [InlineData(64u)]
+    public void StoresOfOneWaveAcrossPages_MarkEveryPageTheyWrite(uint waveSize)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        const uint payload = 0x1234_5678;
+        var program = Program(
+            Vop2(0, "VLshlrevB32", OffsetRegister, Operand((uint)Gen5SpirvTranslator.DeviceAddressPageBits - 4), Gen5Operand.Vector(0)),
+            MoveVector(8, 1, payload),
+            GlobalMemory(16, "GlobalStoreDword", AddressLow, OffsetRegister, 1, 1),
+            EndProgram(24));
+        var run = new Run(vulkan, program, threadCount: 64, waveSize: waveSize);
+        for (var page = 0ul; page < 5; page++)
+        {
+            run.MapPage(GuestBase + page * PageSize, new byte[PageSize]);
+        }
+
+        run.Dispatch(GuestBase, writtenRange: (GuestBase, 5 * PageSize));
+        for (var page = 0ul; page < 4; page++)
+        {
+            Assert.Equal(payload, run.PageWord(GuestBase + page * PageSize, PageSize - PageSize / 16));
+            Assert.True(run.PageWritten(GuestBase + page * PageSize), $"page {page}");
+        }
+
+        Assert.False(run.PageWritten(GuestBase + 4 * PageSize));
+        run.Finish(output, nameof(StoresOfOneWaveAcrossPages_MarkEveryPageTheyWrite));
+    }
+
     // ---- programs ----
 
     // v3 = 0; v1 = load(s[0:1] + v3 + offset); result[0] = v1.
@@ -1314,8 +1346,9 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
             _harness = new ImageTestHarness(vulkan);
             _runner = new LayoutComputeRunner(_harness, Request, shader.Spirv);
             _result = _runner.CreateBuffer(ResultBytes);
-            // As BdaFaultProcessor lays it out: the fault bitmap, a write bitmap of the same size, then 32 words of trace records.
-            _fault = _runner.CreateBuffer(2 * BitmapBytes(tableEntries) + 128);
+            // As BdaFaultProcessor lays it out: the fault bitmap, the device-address and buffer-binding write bitmaps of the same
+            // size, then 32 words of trace records.
+            _fault = _runner.CreateBuffer(3 * BitmapBytes(tableEntries) + 128);
             _tableEntries = tableEntries;
             _callArguments = Gen5ShaderCallLinker.CallEntryArguments(program);
             _callTargets = Gen5ShaderCallLinker.CallTargets(program);
@@ -1379,7 +1412,7 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
 
         private static ulong BitmapBytes(ulong tableEntries) => (tableEntries + 31) / 32 * 4;
 
-        // The fault bitmap and the trace records; the write bitmap between them is PageWritten's.
+        // The fault bitmap and the trace records; the write bitmaps between them are PageWritten's and the buffer marks'.
         public uint[] FaultWords()
         {
             var bytes = _runner.ReadBack(_fault, 0, _fault.Size);
@@ -1387,7 +1420,7 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
             var words = new List<uint>();
             for (var offset = 0; offset < bytes.Length; offset += 4)
             {
-                if (offset < bitmapBytes || offset >= 2 * bitmapBytes) words.Add(ReadWord(bytes, offset));
+                if (offset < bitmapBytes || offset >= 3 * bitmapBytes) words.Add(ReadWord(bytes, offset));
             }
 
             return words.ToArray();

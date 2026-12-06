@@ -241,6 +241,25 @@ public sealed class Gen5SpirvAtomicTranslationTests
         Assert.False(LoadsDwordPair(spirv));
     }
 
+    // A store or atomic to a written buffer marks its guest page in the fault buffer's write bitmap when the layout asks for
+    // it, from the binding's guest base in shader data; without it the program binds no fault buffer and marks nothing.
+    [Theory]
+    [InlineData(0xE0700000u)] // BUFFER_STORE_DWORD v1
+    [InlineData(0xE0E04008u)] // BUFFER_ATOMIC_UMAX v1
+    public void BufferWritesMarkTheirPagesWhenTheLayoutAsks(uint word)
+    {
+        var unmarked = CompileComputeSpirv([word, 0x80000100], BufferDescriptorRegisters(), bufferWriteMarks: false, out var plainLayout);
+        Assert.False(plainLayout.UsesBufferWriteMarks);
+        Assert.Null(plainLayout.Find(DescriptorBindingKind.FaultBuffer));
+        Assert.DoesNotContain((ushort)SpirvOp.AtomicOr, CollectOpcodes(unmarked));
+
+        var marked = CompileComputeSpirv([word, 0x80000100], BufferDescriptorRegisters(), bufferWriteMarks: true, out var layout);
+        Assert.True(layout.UsesBufferWriteMarks);
+        Assert.NotNull(layout.Find(DescriptorBindingKind.FaultBuffer));
+        Assert.Equal(layout.BufferWriteBasesDword + layout.BufferCount * 2, layout.ShaderDataDwordCount);
+        Assert.Contains((ushort)SpirvOp.AtomicOr, CollectOpcodes(marked));
+    }
+
     private static Dictionary<uint, uint> BufferDescriptorRegisters() => new()
     {
         // V# in s[0:3]: base=BufferAddress, stride=0, numRecords=64 bytes, type=0.
@@ -255,9 +274,14 @@ public sealed class Gen5SpirvAtomicTranslationTests
         Dictionary<uint, uint> userDataRegisters) =>
         CollectOpcodes(CompileComputeSpirv(programWords, userDataRegisters));
 
+    private static byte[] CompileComputeSpirv(uint[] programWords, Dictionary<uint, uint> userDataRegisters) =>
+        CompileComputeSpirv(programWords, userDataRegisters, bufferWriteMarks: false, out _);
+
     private static byte[] CompileComputeSpirv(
         uint[] programWords,
-        Dictionary<uint, uint> userDataRegisters)
+        Dictionary<uint, uint> userDataRegisters,
+        bool bufferWriteMarks,
+        out BindingLayout layout)
     {
         var memory = new FakeCpuMemory(ShaderAddress, 0x2000);
         var context = new CpuContext(memory, Generation.Gen5);
@@ -275,11 +299,11 @@ public sealed class Gen5SpirvAtomicTranslationTests
         Assert.True(ResourceMaterializer.Materialize(plan, ResourceTestProgram.Inputs(userData),
             ref snapshot, ref specialization, out var failure), failure.ToString());
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
-        var layout = BindingLayout.Allocate(resources.Info,
+        layout = BindingLayout.Allocate(resources.Info,
             BindingLayout.CollectUserDataRegisters(program, 0, 16),
             BindingLayout.UsesGlobalDataShare(program),
             ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
-            BindingLayout.ReadsShaderBase(program), 0);
+            BindingLayout.ReadsShaderBase(program), 0, bufferWriteMarks: bufferWriteMarks);
         var request = new ShaderCompileRequest(plan, resources, layout);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out error), error);
         return shader.Spirv;

@@ -23,8 +23,12 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private const uint MaxPageWrites = 16384;
     private const ulong PageWriteAreaSize = MaxPageWrites * sizeof(ulong);
     public static long DeviceAddressWritePages;
+    // The buffer-write bitmap after the write bitmap: pages that stores and atomics to buffer bindings wrote
+    // (BindingLayout.UsesBufferWriteMarks). Their bytes are GPU data already; the list only tells the cache which provisional
+    // pages a dispatch really wrote (GuestBufferCache.RefineProvisionalWrites).
+    public static long BufferWritePages;
 
-    // The trace records after the fault and write bitmaps, in words: [16..23] the first device-address fault, [24..31] the
+    // The trace records after the fault, write and buffer-write bitmaps, in words: [16..23] the first device-address fault, [24..31] the
     // first unlinked call; [0..15] are unused. Shaders address them, and the write bitmap before them, from the buffer's end.
     private const ulong TraceRecordBytes = 128;
     private static long _reportedFaults;
@@ -43,11 +47,13 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private readonly GpuBuffer _faultBuffer;
     private readonly GpuBuffer _downloadBuffer;
     private readonly GpuBuffer _writeDownloadBuffer;
+    private readonly GpuBuffer _markDownloadBuffer;
+    private readonly DescriptorSet[] _markSets = new DescriptorSet[MaxPendingFaults];
     private readonly SpanSet _writeRanges = new();
     private readonly DescriptorSet[] _writeSets = new DescriptorSet[MaxPendingFaults];
     private readonly Pipeline _writePipeline;
     private bool _bitmapInitialized;
-    private ulong TraceOffset => 2 * _faultBufferSize;
+    private ulong TraceOffset => 3 * _faultBufferSize;
     private readonly GpuBuffer? _traceDownloadBuffer;
     private readonly ulong[] _faultAreas = new ulong[MaxPendingFaults];
     private readonly DescriptorSet[] _sets = new DescriptorSet[MaxPendingFaults];
@@ -62,9 +68,13 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     public ulong LastRecordedScanTick { get; private set; }
     public ulong LastProcessedScanTick { get; private set; }
     private volatile bool _writeScanRequested;
+    // A scan that only lists the pages buffer bindings marked (GuestBufferCache.RefineProvisionalWrites): it publishes no
+    // device-address write the cache does not already hold, so it leaves HasUnpublishedWrites alone.
+    private volatile bool _refinementScanRequested;
     private volatile int _writeScansInFlight;
     private bool _retryFaultScan;
     private bool _writeListOverflowed;
+    private bool _markListOverflowed;
     public bool ScanPending => _writeScansInFlight != 0;
 
     public BdaFaultProcessor(GpuDeviceInfo device, SubmissionScheduler scheduler, GuestBufferCache cache, int pageBits, ulong pageCount)
@@ -76,10 +86,11 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _pageCount = pageCount;
         _faultBufferSize = pageCount / 8;
         _faultBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
-            2 * _faultBufferSize + TraceRecordBytes);
+            3 * _faultBufferSize + TraceRecordBytes);
         _traceDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * 256);
         _downloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageFaultAreaSize);
         _writeDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageWriteAreaSize);
+        _markDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageWriteAreaSize);
 
         var vk = device.Vk;
         var bindings = stackalloc DescriptorSetLayoutBinding[2];
@@ -148,11 +159,11 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _writePipeline = CreateProcessPipeline(SpirvFixedShaders.CreateFaultBufferProcess(MaxPageWrites));
 
         // One pre-written set per area replaces push descriptors; the bindings never change.
-        var poolSize = new DescriptorPoolSize { Type = DescriptorType.StorageBuffer, DescriptorCount = 4 * MaxPendingFaults };
+        var poolSize = new DescriptorPoolSize { Type = DescriptorType.StorageBuffer, DescriptorCount = 6 * MaxPendingFaults };
         var poolInfo = new DescriptorPoolCreateInfo
         {
             SType = StructureType.DescriptorPoolCreateInfo,
-            MaxSets = 2 * MaxPendingFaults,
+            MaxSets = 3 * MaxPendingFaults,
             PoolSizeCount = 1,
             PPoolSizes = &poolSize,
         };
@@ -177,6 +188,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         fixed (DescriptorSet* sets = _writeSets)
         {
             RequireSuccess(vk.AllocateDescriptorSets(device.Device, &allocateInfo, sets), "Write-bitmap descriptor set allocation");
+        }
+        fixed (DescriptorSet* sets = _markSets)
+        {
+            RequireSuccess(vk.AllocateDescriptorSets(device.Device, &allocateInfo, sets), "Buffer-write-bitmap descriptor set allocation");
         }
 
         var infos = stackalloc DescriptorBufferInfo[2 * MaxPendingFaults];
@@ -210,6 +225,25 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 {
                     SType = StructureType.WriteDescriptorSet,
                     DstSet = _writeSets[area],
+                    DstBinding = binding,
+                    DescriptorCount = 1,
+                    DescriptorType = DescriptorType.StorageBuffer,
+                    PBufferInfo = infos + 2 * area + binding,
+                };
+            }
+        }
+
+        vk.UpdateDescriptorSets(device.Device, 2 * MaxPendingFaults, writes, 0, null);
+        for (var area = 0; area < MaxPendingFaults; area++)
+        {
+            infos[2 * area] = new DescriptorBufferInfo(_faultBuffer.Handle, 2 * _faultBufferSize, _faultBufferSize);
+            infos[2 * area + 1] = new DescriptorBufferInfo(_markDownloadBuffer.Handle, (ulong)area * PageWriteAreaSize, PageWriteAreaSize);
+            for (uint binding = 0; binding < 2; binding++)
+            {
+                writes[2 * area + binding] = new WriteDescriptorSet
+                {
+                    SType = StructureType.WriteDescriptorSet,
+                    DstSet = _markSets[area],
                     DstBinding = binding,
                     DescriptorCount = 1,
                     DescriptorType = DescriptorType.StorageBuffer,
@@ -276,10 +310,17 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         }
     }
 
-    internal bool NeedsRescan => _retryFaultScan || _writeScanRequested;
+    // A refinement scan is recorded at most once per tick: one scan covers every writer recorded at an earlier tick.
+    internal bool NeedsRescan => _retryFaultScan || _writeScanRequested ||
+        (_refinementScanRequested && LastRecordedScanTick < _scheduler.CurrentTick);
     internal bool WriteScanRequiredForRetirement => _writeScanRequested || _writeListOverflowed;
     internal bool HasUnpublishedWrites => _writeScanRequested || ScanPending;
     internal void NoteDeviceAddressWriter() => _writeScanRequested = true;
+    internal void RequestRefinementScan() => _refinementScanRequested = true;
+
+    // Whether the write bitmap has a bit for every page of the range: a store outside it is not listed by any scan.
+    internal bool CoversWrites(ulong address, ulong size) =>
+        size != 0 && address <= _pageCount * _pageSize && size <= _pageCount * _pageSize - address;
 
     public void ProcessFaultBuffer()
     {
@@ -296,7 +337,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         }
 
         _retryFaultScan = false;
-        var scanWrites = _writeScanRequested;
+        var deviceWrites = _writeScanRequested;
+        var scanMarks = _refinementScanRequested && LastRecordedScanTick < _scheduler.CurrentTick;
+        // A refinement also lists the device-address writes up to its tick, which confirm the pages they wrote.
+        var scanWrites = deviceWrites || scanMarks;
 
         var offset = _currentArea * PageFaultAreaSize;
         _downloadBuffer.Mapped.Slice((int)offset, sizeof(ulong)).Clear();
@@ -306,6 +350,12 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         {
             _writeDownloadBuffer.Mapped.Slice((int)writeOffset, sizeof(ulong)).Clear();
             _writeDownloadBuffer.Flush(writeOffset, sizeof(ulong));
+        }
+
+        if (scanMarks)
+        {
+            _markDownloadBuffer.Mapped.Slice((int)writeOffset, sizeof(ulong)).Clear();
+            _markDownloadBuffer.Flush(writeOffset, sizeof(ulong));
         }
 
         _ = FaultBuffer;
@@ -319,7 +369,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
             Buffer = _faultBuffer.Handle,
             Offset = 0,
-            Size = scanWrites ? 2 * _faultBufferSize : _faultBufferSize,
+            Size = (scanMarks ? 3UL : scanWrites ? 2UL : 1UL) * _faultBufferSize,
         };
 
         _scheduler.EndRendering();
@@ -353,8 +403,18 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
             }
         }
+        if (scanMarks)
+        {
+            var markSet = _markSets[_currentArea];
+            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+            {
+                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _writePipeline);
+                vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &markSet, 0, null);
+                vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
+            }
+        }
         // The next shaders see the cleared bitmaps and the host sees the completed lists after the tick.
-        var postBarriers = stackalloc BufferMemoryBarrier2[3];
+        var postBarriers = stackalloc BufferMemoryBarrier2[4];
         postBarriers[0] = preBarrier;
         postBarriers[1] = new BufferMemoryBarrier2
         {
@@ -374,17 +434,27 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             postBarriers[2].Offset = writeOffset;
             postBarriers[2].Size = PageWriteAreaSize;
         }
+        var postBarrierCount = scanWrites ? 3u : 2u;
+        if (scanMarks)
+        {
+            postBarriers[postBarrierCount] = postBarriers[1];
+            postBarriers[postBarrierCount].Buffer = _markDownloadBuffer.Handle;
+            postBarriers[postBarrierCount].Offset = writeOffset;
+            postBarriers[postBarrierCount].Size = PageWriteAreaSize;
+            postBarrierCount++;
+        }
         VulkanSynchronization.PipelineBarrier(vk,
             command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, 0,
-            0, null, scanWrites ? 3u : 2u, postBarriers, 0, null);
+            0, null, postBarrierCount, postBarriers, 0, null);
 
         var area = _currentArea;
         var scanTick = _scheduler.CurrentTick;
         if (scanWrites)
         {
             LastRecordedScanTick = scanTick;
-            _writeScansInFlight++;
+            if (deviceWrites) _writeScansInFlight++;
             _writeScanRequested = false;
+            _refinementScanRequested = false;
         }
         if (_traceDownloadBuffer is not null)
         {
@@ -425,7 +495,20 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 _writeRanges.ForEach((start, size) => _cache.NoteDeviceAddressWrites(start, size));
                 _writeRanges.Clear();
                 LastProcessedScanTick = Math.Max(LastProcessedScanTick, scanTick);
-                _writeScansInFlight--;
+                if (deviceWrites) _writeScansInFlight--;
+            }
+            if (scanMarks)
+            {
+                _markDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
+                var pages = MemoryMarshal.Cast<byte, ulong>(_markDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
+                _markListOverflowed = pages[0] >= MaxPageWrites;
+                var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
+                for (var index = 1; index <= written; index++)
+                    _cache.ConfirmProvisionalWrites(pages[index], _pageSize);
+                Interlocked.Add(ref BufferWritePages, written);
+                // Pages a full list left in a bitmap are listed by a later scan, which refines instead.
+                if (_writeListOverflowed || _markListOverflowed || _cache.RefineProvisionalWrites(scanTick))
+                    _refinementScanRequested = true;
             }
             _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
             _faultRanges.Clear();
@@ -497,6 +580,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         vk.DestroyDescriptorSetLayout(_device.Device, _layout, null);
         _downloadBuffer.Dispose();
         _writeDownloadBuffer.Dispose();
+        _markDownloadBuffer.Dispose();
         _traceDownloadBuffer?.Dispose();
         _faultBuffer.Dispose();
     }

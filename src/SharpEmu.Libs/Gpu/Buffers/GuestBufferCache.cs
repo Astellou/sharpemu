@@ -350,7 +350,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     public (GpuBuffer Buffer, ulong Offset) ObtainBuffer(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer = false,
-        ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false)
+        ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false,
+        bool marksWrittenPages = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -452,7 +453,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 Diagnostics.DccWriterTrace.RecordWrite(guestAddress, size);
             }
 
-            TrackWrittenRange(buffer, guestAddress, size);
+            // A program that marks the pages it writes lets a later scan return the others (RefineProvisionalWrites).
+            TrackWrittenRange(buffer, guestAddress, size, provisional: marksWrittenPages && _faults.CoversWrites(guestAddress, size));
         }
         else OverlayGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
 
@@ -483,6 +485,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void NoteDeviceAddressWrites(ulong address, ulong size)
     {
         if (size == 0) return;
+        ConfirmProvisionalWrites(address, size);
         var end = address + size;
         var accepted = new List<GuestSpan>();
         var index = _registry.FindFirstOverlappingIndex(address);
@@ -515,8 +518,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size)
+    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool provisional = false)
     {
+        if (provisional)
+        {
+            NoteProvisionalWrite(address, size);
+        }
+        else
+        {
+            ConfirmProvisionalWrites(address, size);
+        }
+
         if (!_gpuModifiedRanges.Contains(address, size))
         {
             using (WriteGpuModified())
@@ -2648,7 +2660,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal long StalePiecesKept { get; private set; }
 
     public static string TakeAsyncReadbackReport() => FormattableString.Invariant(
-        $"[PERF][ASYNC_READBACK] applied={Interlocked.Exchange(ref _reportedApplied, 0)} retried={Interlocked.Exchange(ref _reportedRetried, 0)} published_pieces={Interlocked.Exchange(ref _reportedPublishedPieces, 0)} stale_pieces={Interlocked.Exchange(ref _reportedStalePieces, 0)} eager_started={Interlocked.Exchange(ref _reportedEagerStarted, 0)} eager_used={Interlocked.Exchange(ref _reportedEagerUsed, 0)} eager_stale={Interlocked.Exchange(ref _reportedEagerStale, 0)} eager_muted={Interlocked.Exchange(ref _reportedEagerMuted, 0)} mapped_demand={Interlocked.Exchange(ref MappedDemandReadbacks, 0)} mapped_prefetch_used={Interlocked.Exchange(ref _reportedMappedWindowsConsumed, 0)}");
+        $"[PERF][ASYNC_READBACK] applied={Interlocked.Exchange(ref _reportedApplied, 0)} retried={Interlocked.Exchange(ref _reportedRetried, 0)} published_pieces={Interlocked.Exchange(ref _reportedPublishedPieces, 0)} stale_pieces={Interlocked.Exchange(ref _reportedStalePieces, 0)} eager_started={Interlocked.Exchange(ref _reportedEagerStarted, 0)} eager_used={Interlocked.Exchange(ref _reportedEagerUsed, 0)} eager_stale={Interlocked.Exchange(ref _reportedEagerStale, 0)} eager_muted={Interlocked.Exchange(ref _reportedEagerMuted, 0)} mapped_demand={Interlocked.Exchange(ref MappedDemandReadbacks, 0)} mapped_prefetch_used={Interlocked.Exchange(ref _reportedMappedWindowsConsumed, 0)} provisional_returned_bytes={Interlocked.Exchange(ref ProvisionalBytesReturned, 0)}");
+
 
     private sealed record PendingDownload
     {

@@ -396,6 +396,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     // Where the elements of each heap view of the program are for the draw (HeapView), two dwords each.
     public uint HeapViewCount { get; init; }
+
+    // Every store and atomic to a buffer binding marks the guest page it wrote in the fault buffer's write bitmap, as a
+    // device-address store does, from the guest address of the binding's first dword (BufferWriteBasesDword, two dwords
+    // per binding). The host can then keep only the pages a dispatch really wrote GPU-dirty.
+    public bool UsesBufferWriteMarks { get; init; }
     public IReadOnlyList<uint> UserDataRegisters { get; init; } = [];
     public IReadOnlyList<DescriptorBinding> Descriptors { get; init; } = [];
 
@@ -431,7 +436,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public uint BufferFormatsDword => CompareImagesDword + (CompareImageCount + 31) / 32;
     public uint HeapViewsDword => BufferFormatsDword + BufferFormatCount;
 
-    public uint ShaderDataDwordCount => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
+    public uint BufferWriteBasesDword => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
+
+    public uint ShaderDataDwordCount => BufferWriteBasesDword + (UsesBufferWriteMarks ? BufferCount * 2 : 0u);
 
     public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
     {
@@ -698,7 +705,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool pushDataAtTop = false,
         bool tableBlock = false,
         bool usesBufferLengths = false,
-        bool usesTessellationData = false)
+        bool usesTessellationData = false,
+        bool bufferWriteMarks = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations != 0);
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
@@ -713,11 +721,13 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             ? (uint)info.Samplers.Count : 0;
         var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
         var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
+        var usesBufferWriteMarks = bufferWriteMarks && !usesTableBlock && info.Buffers.Any(static buffer => buffer.Written);
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
             (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
             (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
-            (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount;
+            (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
+            (usesBufferWriteMarks ? (uint)info.Buffers.Count * 2 : 0u);
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -780,6 +790,10 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         if (info.UsesDeviceAddresses)
         {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.DeviceAddressPageTable, []));
+        }
+
+        if (info.UsesDeviceAddresses || usesBufferWriteMarks)
+        {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FaultBuffer, []));
         }
 
@@ -838,6 +852,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             BufferFormatCount = bufferFormatCount,
             UsesBindlessHeap = info.UsesBindlessHeap,
             HeapViewCount = info.HeapViewCount,
+            UsesBufferWriteMarks = usesBufferWriteMarks,
             UserDataRegisters = userDataRegisters,
             Descriptors = descriptors,
         };
@@ -867,6 +882,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         BufferFormatCount == other.BufferFormatCount &&
         UsesBindlessHeap == other.UsesBindlessHeap &&
         HeapViewCount == other.HeapViewCount &&
+        UsesBufferWriteMarks == other.UsesBufferWriteMarks &&
         UserDataRegisters.SequenceEqual(other.UserDataRegisters) &&
         Descriptors.Count == other.Descriptors.Count &&
         Descriptors.Zip(other.Descriptors).All(pair => pair.First.Kind == pair.Second.Kind && pair.First.Resources.SequenceEqual(pair.Second.Resources));
@@ -905,7 +921,7 @@ public static class BindingLayoutValidator
             usesFlattenedTable, usesShaderBase, layout.AllocationCursor,
             layout.UsesDispatchThreadLimits, layout.UsesMeshDrawParameters, layout.CallArgumentCount, layout.CallTargetCount,
             layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths,
-            usesTessellationData: layout.UsesTessellationData);
+            usesTessellationData: layout.UsesTessellationData, bufferWriteMarks: layout.UsesBufferWriteMarks);
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(

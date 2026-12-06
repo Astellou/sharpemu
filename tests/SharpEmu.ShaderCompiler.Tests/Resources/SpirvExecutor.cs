@@ -254,6 +254,9 @@ internal sealed class SpirvExecutor
             case SpirvOp.LogicalOr: return Bool(Arg(3) != 0 || Arg(4) != 0);
             case SpirvOp.LogicalNot: return Bool(Arg(3) == 0);
             case SpirvOp.Select: return Value(values, Arg(3) != 0 ? w[4] : w[5]);
+            // The only invocation is the subgroup's first active one.
+            case SpirvOp.GroupNonUniformBroadcastFirst: return Value(values, w[4]);
+            case SpirvOp.GroupNonUniformElect: return Bool(true);
             case SpirvOp.CompositeConstruct: return w[3..].Select(id => Value(values, id)).ToArray();
             case SpirvOp.CompositeExtract:
                 var composite = Value(values, w[3]);
