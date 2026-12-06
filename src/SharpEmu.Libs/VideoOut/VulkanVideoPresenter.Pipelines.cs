@@ -218,9 +218,21 @@ internal static unsafe partial class VulkanVideoPresenter
 
         SampleCountFlags IShaderPipelineHost.NoAttachmentSampleCounts => _noAttachmentSampleCounts;
 
+        // A resource read of memory past the space the page trackers cover fails as unreadable memory does: no buffer or
+        // image can live there, and the trackers treat such a range as an emulator invariant violation. A guest table can
+        // hold any value, and a word the materializer follows can point there.
+        private static bool IsTrackedResourceSpan(ulong address, ulong size) =>
+            new SharpEmu.HLE.GpuMemory.GuestSpan(address, size).IsValid;
+
         // A range the GPU wrote is downloaded first, so the word is what the guest CPU would read.
         public bool TryReadGuestWord(ulong address, out uint word)
         {
+            if (!IsTrackedResourceSpan(address, sizeof(uint)))
+            {
+                word = 0;
+                return false;
+            }
+
             if (OnResolveWorker)
             {
                 return ReadWordOnResolveWorker(address, out word);
@@ -325,6 +337,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             using var profile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.CleanGuestRead);
             word = 0;
+            if (!IsTrackedResourceSpan(address, sizeof(uint))) return false;
             if (ResourceMaterializer.SpeculativeReadRefused || !CompletePendingPublicationsForResourceRead(address, sizeof(uint))) return false;
             if (!_guestMemory.CanRead(address, sizeof(uint)))
             {
@@ -737,6 +750,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // The same ownership rules as the two word readers, checked once for a whole range.
         public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
         {
+            if (!IsTrackedResourceSpan(address, (ulong)destination.Length))
+            {
+                return false;
+            }
+
             if (OnResolveWorker)
             {
                 return ReadResidentBytesOnResolveWorker(address, destination, clean);
