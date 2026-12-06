@@ -789,6 +789,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var bytes = records * size;
+            // A contiguous view that keeps its baseline compares the guest's bytes in place: most scans find nothing
+            // changed, and copying the whole view first doubled the memory they read.
+            if (view.Stride == (uint)size && scan.Words.Length == bytes && SameScanBaseline(scan, heap, view) &&
+                _guestMemory.TryCompare(view.DescriptorAddress(heap, 0), scan.Words, out var unchanged) && unchanged)
+            {
+                scan.Heap = heap;
+                scan.View = view;
+                if (rescan)
+                {
+                    HeapRevalidationScans.Increment();
+                }
+
+                NoteGpuDirtyScan(heap, view, records, size);
+                return;
+            }
+
             if (scan.Scratch.Length != bytes)
             {
                 scan.Scratch = new byte[bytes];
@@ -820,8 +836,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // of thousands of textures does not create an image for each. A single record's index is known, so it still
             // counts as written. A view that grew or shrank compares the records it shares, and the records it gained
             // count as written (a texture heap grows as the guest streams textures in).
-            if (scan.Words.Length == 0 || scan.Heap.Base != heap.Base || scan.View.Stride != view.Stride ||
-                scan.View.FieldOffset != view.FieldOffset || scan.Heap.DescriptorBytes != heap.DescriptorBytes)
+            if (scan.Words.Length == 0 || !SameScanBaseline(scan, heap, view))
             {
                 scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
             }
@@ -839,13 +854,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 HeapRevalidationScans.Increment();
             }
 
-            // The guest's bytes only: a record a transfer or a shader left on the GPU compares as it was before.
-            var start = view.DescriptorAddress(heap, 0);
-            var reach = (ulong)(records - 1) * view.Stride + (ulong)size;
-            if (_bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
-            {
-                HeapGpuDirtyScans.Increment();
-            }
+            NoteGpuDirtyScan(heap, view, records, size);
 
             // Most compares find no record changed: one compare of the whole view first.
             if (next.SequenceEqual(scan.Words))
@@ -887,6 +896,22 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 now.CopyTo(before);
                 ResolveWrittenRecord(region, (uint)record, words);
+            }
+        }
+
+        // Whether the scan's last words are of the same records: the same heap address, stride, field and record size.
+        private static bool SameScanBaseline(HeapRecordScan scan, BindlessHeapDescriptor heap, HeapView view) =>
+            scan.Heap.Base == heap.Base && scan.View.Stride == view.Stride &&
+            scan.View.FieldOffset == view.FieldOffset && scan.Heap.DescriptorBytes == heap.DescriptorBytes;
+
+        // The guest's bytes only: a record a transfer or a shader left on the GPU compares as it was before.
+        private void NoteGpuDirtyScan(BindlessHeapDescriptor heap, HeapView view, int records, int size)
+        {
+            var start = view.DescriptorAddress(heap, 0);
+            var reach = (ulong)(records - 1) * view.Stride + (ulong)size;
+            if (_bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
+            {
+                HeapGpuDirtyScans.Increment();
             }
         }
 
