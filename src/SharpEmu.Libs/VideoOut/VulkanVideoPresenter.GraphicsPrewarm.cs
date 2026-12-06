@@ -77,6 +77,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 ? items
                 : items.Where(static item => item is not PixelPrewarmItem).ToList();
             var recorded = pending.Count;
+            pending = [.. pending.Where(item => !list.IsRetired(item.Identity, _prewarmBuildKey))];
+            var retired = recorded - pending.Count;
+            recorded = pending.Count;
             if (PrewarmBinarySkip && recorded != 0 && CompletedGraphicsPrewarm(list, buildStamp) is { Count: > 0 } completed)
             {
                 pending = pending.Where(item => !completed.Contains(item.Identity)).ToList();
@@ -101,7 +104,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Graphics prewarm started: pixel={pending.Count(static item => item is PixelPrewarmItem)} " +
                 $"pre_rasterization={pending.Count(static item => item is PreRasterizationPrewarmItem)} " +
-                $"resumed={recorded - pending.Count} missing={missing} workers={workerCount}");
+                $"resumed={recorded - pending.Count} missing={missing} retired={retired} workers={workerCount}");
             PrewarmWorkers.Add(new PrewarmPool.Lane(pending.Count,
                 (out float start) =>
                 {
@@ -119,6 +122,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (Prewarm(item, compiler))
                     {
                         _graphicsPrewarmCompleted.Enqueue(item.Identity);
+                    }
+                    else
+                    {
+                        RetirePrewarmRecord(item.Identity);
                     }
 
                     Interlocked.Increment(ref _shaderPrewarmGraphicsDone);

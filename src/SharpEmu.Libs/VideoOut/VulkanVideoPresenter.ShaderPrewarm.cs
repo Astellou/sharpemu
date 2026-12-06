@@ -110,6 +110,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Volatile.Write(ref _shaderPrewarmList, list);
             var compiler = GuestGpu.Current;
             var buildStamp = ShaderPrewarmStamp(compiler);
+            _prewarmBuildKey = ShaderPrewarmList.BuildKey(buildStamp);
             // Whole pipelines serve a device that creates whole pipelines. With pipeline libraries the session links the parts
             // the graphics prewarm stores (StartGraphicsPrewarm) and would never take a whole pipeline built here.
             var pipelines = !_graphicsPipelineLibraries;
@@ -137,6 +138,9 @@ internal static unsafe partial class VulkanVideoPresenter
             _loadedPrewarmCache = [];
             IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> pending = list.LoadedComputeStarts();
             var missingCode = list.LoadedComputeCount - pending.Count;
+            var loaded = pending.Count;
+            pending = [.. pending.Where(item => !list.IsRetired(ShaderPrewarmList.Identity(item.Record), _prewarmBuildKey))];
+            var retired = loaded - pending.Count;
             if (PrewarmLinked != "all")
             {
                 var plain = pending.Where(static item => item.Record.Linked is null).ToList();
@@ -155,6 +159,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             IReadOnlyList<PipelinePrewarmItem> graphics = pipelines ? list.LoadedPipelines() : [];
             Interlocked.Add(ref _shaderPrewarmFailed, missingCode + pipelineCount - graphics.Count);
+            loaded = graphics.Count;
+            graphics = [.. graphics.Where(item => !list.IsRetired(item.Identity, _prewarmBuildKey))];
+            retired += loaded - graphics.Count;
             var started = Stopwatch.GetTimestamp();
             if (pending.Count == 0 && graphics.Count == 0)
             {
@@ -188,7 +195,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ShowShaderCacheProgress(_shaderPrewarmProgressView);
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Shader prewarm started: compute={pending.Count} graphics={graphics.Count} workers={workerCount} " +
-                $"dropped_linked={Volatile.Read(ref _shaderPrewarmDroppedLinked)}");
+                $"dropped_linked={Volatile.Read(ref _shaderPrewarmDroppedLinked)} retired={retired}");
             SetShaderPrewarmState(true);
             if (pending.Count != 0)
             {
@@ -496,6 +503,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
+                RetirePrewarmRecord(ShaderPrewarmList.Identity(record));
                 return false;
             }
 
@@ -568,6 +576,7 @@ internal static unsafe partial class VulkanVideoPresenter
             catch (Exception exception)
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, exception.Message);
+                RetirePrewarmRecord(ShaderPrewarmList.Identity(record));
                 return false;
             }
             finally
@@ -669,6 +678,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (vertex is null || (item.Pixel is not null && pixel is null))
             {
                 Interlocked.Increment(ref _shaderPrewarmFailed);
+                RetirePrewarmRecord(item.Identity);
                 return false;
             }
 
@@ -717,6 +727,7 @@ internal static unsafe partial class VulkanVideoPresenter
             catch (Exception exception)
             {
                 NoteShaderPrewarmFailure("vs", item.Vertex.Record.Hash, item.Vertex.Record.Registered.CodeAddress, exception.Message);
+                RetirePrewarmRecord(item.Identity);
                 return false;
             }
             finally
@@ -770,6 +781,19 @@ internal static unsafe partial class VulkanVideoPresenter
             while (_prewarmStageModules.TryTake(out var module))
             {
                 _vk.DestroyShaderModule(_device, module, null);
+            }
+        }
+
+        // The key of this build's prewarm stamp (ShaderPrewarmList.BuildKey).
+        private ulong _prewarmBuildKey;
+
+        // A record the prewarm failed to build: this build's later prewarms skip it (ShaderPrewarmList.RetireRecord). A
+        // failure while the prewarm stops says nothing about the record.
+        private void RetirePrewarmRecord(ulong identity)
+        {
+            if (!_shaderPrewarmStopping && Volatile.Read(ref _shaderPrewarmList) is { } list)
+            {
+                list.RetireRecord(identity, _prewarmBuildKey);
             }
         }
 

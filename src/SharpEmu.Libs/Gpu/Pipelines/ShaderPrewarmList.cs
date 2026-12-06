@@ -365,6 +365,11 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     // sooner.
     private const byte ComputeCostKind = 8;
     private const float MinimumComputeCostSeconds = 1;
+    // A record the prewarm of one build failed to build (RetireRecord), in the side file: the record's identity, then the
+    // build's key (BuildKey). The prewarms of that build skip the record; another build, whose translation can differ,
+    // tries it again.
+    private const byte RetiredKind = 9;
+    private const int RetiredPayloadBytes = 2 * sizeof(ulong);
     // Kinds 7 and 8: a record identity, then seconds.
     private const int ComputeSecondsPayloadBytes = sizeof(ulong) + sizeof(float);
     // Kinds 5 and 6 (vertex prewarm records): ShaderPrewarmList.Vertex.cs.
@@ -399,6 +404,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     // The programs a record says plan their image tables as heap records, by hash, code size and continuation offset.
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _heapRecordPrograms = new();
     private readonly HashSet<ulong> _computes = [];
+    private readonly HashSet<(ulong Identity, ulong Build)> _retired = [];
     private readonly Dictionary<ulong, float> _computeFirstUses = new();
     private readonly Dictionary<ulong, float> _computeCosts = new();
     private readonly Dictionary<(ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset), ShaderCodeCapture> _loadedCodes = new();
@@ -591,6 +597,32 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     public bool HasLinkedComputes => _loadedComputes.Any(record => record.Linked is not null);
 
     public static ulong Identity(ComputePrewarmRecord record) => XxHash3.HashToUInt64(SerializeCompute(record, address: 0));
+
+    // The key of a build's prewarm stamp, under which RetireRecord retires records.
+    public static ulong BuildKey(string buildStamp) => XxHash3.HashToUInt64(Encoding.UTF8.GetBytes(buildStamp));
+
+    // Records that a record, by its identity, failed to build in this build's prewarm, so its later prewarms skip it.
+    public void RetireRecord(ulong identity, ulong build)
+    {
+        var payload = new byte[RetiredPayloadBytes];
+        BitConverter.TryWriteBytes(payload, identity);
+        BitConverter.TryWriteBytes(payload.AsSpan(sizeof(ulong)), build);
+        lock (_gate)
+        {
+            if (!_failed && _retired.Add((identity, build)))
+            {
+                Append(_extension, RetiredKind, payload);
+            }
+        }
+    }
+
+    public bool IsRetired(ulong identity, ulong build)
+    {
+        lock (_gate)
+        {
+            return _retired.Contains((identity, build));
+        }
+    }
 
     // A graphics program loaded at another address translates the same (the program cache keys omit the address), so
     // its record's identity leaves the address out and a session that meets the program elsewhere records nothing new.
@@ -1073,6 +1105,15 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
                     return true;
                 }
+
+                case RetiredKind:
+                    if (payload.Length != RetiredPayloadBytes)
+                    {
+                        return false;
+                    }
+
+                    _retired.Add((BitConverter.ToUInt64(payload, 0), BitConverter.ToUInt64(payload, sizeof(ulong))));
+                    return true;
 
                 default:
                     return TryLoadGraphicsRecord(kind, payload);

@@ -88,6 +88,23 @@ public sealed class ShaderPrewarmListTests : IDisposable
         Assert.Empty(rejected.Requests);
     }
 
+    [Fact]
+    public void ARetiredRecordStaysRetiredForItsBuildOnly()
+    {
+        var build = ShaderPrewarmList.BuildKey("build-a");
+        var other = ShaderPrewarmList.BuildKey("build-b");
+        using (var list = Open())
+        {
+            list.RetireRecord(0x1234, build);
+            list.RetireRecord(0x1234, build);
+            Assert.True(list.IsRetired(0x1234, build));
+        }
+        using var reloaded = Open();
+        Assert.True(reloaded.IsRetired(0x1234, build));
+        Assert.False(reloaded.IsRetired(0x1234, other));
+        Assert.False(reloaded.IsRetired(0x5678, build));
+    }
+
     private ShaderPrewarmList Open() => ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not open.");
 
     [Theory]
