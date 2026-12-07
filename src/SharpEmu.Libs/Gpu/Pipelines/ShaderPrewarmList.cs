@@ -365,9 +365,9 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     // sooner.
     private const byte ComputeCostKind = 8;
     private const float MinimumComputeCostSeconds = 1;
-    // A record the prewarm of one build failed to build (RetireRecord), in the side file: the record's identity, then the
-    // build's key (BuildKey). The prewarms of that build skip the record; another build, whose translation can differ,
-    // tries it again.
+    // A record the prewarm failed to build (RetireRecord), in the side file: the record's identity, then the key of the
+    // build that failed it (BuildKey). Every later prewarm skips the record, whatever its build: a rebuild changes the key,
+    // so a key-bound retirement would replay the failure at each launch. The program still builds at its first use.
     private const byte RetiredKind = 9;
     private const int RetiredPayloadBytes = 2 * sizeof(ulong);
     // Kinds 7 and 8: a record identity, then seconds.
@@ -404,7 +404,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     // The programs a record says plan their image tables as heap records, by hash, code size and continuation offset.
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _heapRecordPrograms = new();
     private readonly HashSet<ulong> _computes = [];
-    private readonly HashSet<(ulong Identity, ulong Build)> _retired = [];
+    private readonly HashSet<ulong> _retired = [];
     private readonly Dictionary<ulong, float> _computeFirstUses = new();
     private readonly Dictionary<ulong, float> _computeCosts = new();
     private readonly Dictionary<(ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset), ShaderCodeCapture> _loadedCodes = new();
@@ -598,10 +598,10 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
     public static ulong Identity(ComputePrewarmRecord record) => XxHash3.HashToUInt64(SerializeCompute(record, address: 0));
 
-    // The key of a build's prewarm stamp, under which RetireRecord retires records.
+    // The key of a build's prewarm stamp, which RetireRecord stores beside a retired record.
     public static ulong BuildKey(string buildStamp) => XxHash3.HashToUInt64(Encoding.UTF8.GetBytes(buildStamp));
 
-    // Records that a record, by its identity, failed to build in this build's prewarm, so its later prewarms skip it.
+    // Records that a record, by its identity, failed to build in a prewarm, so every later prewarm skips it.
     public void RetireRecord(ulong identity, ulong build)
     {
         var payload = new byte[RetiredPayloadBytes];
@@ -609,18 +609,18 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         BitConverter.TryWriteBytes(payload.AsSpan(sizeof(ulong)), build);
         lock (_gate)
         {
-            if (!_failed && _retired.Add((identity, build)))
+            if (!_failed && _retired.Add(identity))
             {
                 Append(_extension, RetiredKind, payload);
             }
         }
     }
 
-    public bool IsRetired(ulong identity, ulong build)
+    public bool IsRetired(ulong identity)
     {
         lock (_gate)
         {
-            return _retired.Contains((identity, build));
+            return _retired.Contains(identity);
         }
     }
 
@@ -925,6 +925,103 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     {
         LoadMain();
         LoadExtension();
+        PruneRetiredComputes();
+        _mainContent = [];
+        _mainRecords.Clear();
+    }
+
+    // The main list as it loaded, and where each of its records lies in it, until the load ends.
+    private byte[] _mainContent = [];
+    private readonly List<(int Offset, int Length)> _mainRecords = [];
+
+    // Removes the compute records retired by an earlier prewarm (RetireRecord) from the main list, with the code records
+    // no remaining record of the list uses. The identities stay known (_computes), so a session that meets a removed
+    // program again does not record it anew; the side file keeps the retirements, which stop it for good.
+    private void PruneRetiredComputes()
+    {
+        if (_retired.Count == 0 || !_loadedComputes.Any(record => _retired.Contains(Identity(record))))
+        {
+            return;
+        }
+
+        var kept = new List<(int Offset, int Length)>(_mainRecords.Count);
+        var usedCodes = new HashSet<(ulong Hash, uint CodeSize, ulong Address, ulong ContinuationAddressOffset)>();
+        var codes = new List<((int Offset, int Length) Span, (ulong, uint, ulong, ulong) Key)>();
+        foreach (var span in _mainRecords)
+        {
+            var body = _mainContent.AsSpan(span.Offset + RecordHeaderBytes, span.Length - RecordHeaderBytes);
+            switch (body[0])
+            {
+                case CodeKind:
+                    codes.Add((span, DeserializeCode(body[1..].ToArray()).Key));
+                    continue;
+                case ComputeKind:
+                {
+                    var record = DeserializeCompute(body[1..].ToArray());
+                    if (_retired.Contains(Identity(record)))
+                    {
+                        continue;
+                    }
+
+                    usedCodes.Add(record.CodeKey);
+                    break;
+                }
+
+                case PixelKind when TryDeserializePixel(body[1..].ToArray()) is { } pixel:
+                    usedCodes.Add(pixel.CodeKey);
+                    break;
+            }
+
+            kept.Add(span);
+        }
+
+        var removedCodes = 0;
+        foreach (var (span, key) in codes)
+        {
+            if (usedCodes.Contains(key))
+            {
+                kept.Add(span);
+            }
+            else
+            {
+                removedCodes++;
+                _codes.Remove(key);
+                if (!_extensionCodes.Contains(key))
+                {
+                    _loadedCodes.Remove(key);
+                }
+            }
+        }
+
+        // The records keep their order, the code records of a program before it, as RecordCompute appends them.
+        kept.Sort(static (left, right) => left.Offset.CompareTo(right.Offset));
+        var content = new byte[3 * sizeof(uint) + kept.Sum(static span => span.Length)];
+        _mainContent.AsSpan(0, 3 * sizeof(uint)).CopyTo(content);
+        var offset = 3 * sizeof(uint);
+        foreach (var span in kept)
+        {
+            _mainContent.AsSpan(span.Offset, span.Length).CopyTo(content.AsSpan(offset));
+            offset += span.Length;
+        }
+
+        var removed = _loadedComputes.RemoveAll(record => _retired.Contains(Identity(record)));
+        try
+        {
+            // In place: the kept records are a subsequence of the file, so a write cut short leaves whole records ahead of
+            // a torn one, and the next load cuts the file there.
+            _file.Position = 0;
+            _file.Write(content);
+            _file.SetLength(content.Length);
+            _file.Flush();
+            _loadedCoverage = Convert.ToHexString(SHA256.HashData(content));
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Shader prewarm list: removed {removed} failed compute records and {removedCodes} unused codes.");
+        }
+        catch (IOException exception)
+        {
+            _failed = true;
+            Console.Error.WriteLine($"[LOADER][WARN] Shader prewarm list prune failed: {exception.Message}");
+        }
     }
 
     private void LoadMain()
@@ -955,12 +1052,14 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     break;
                 }
 
+                _mainRecords.Add((offset, RecordHeaderBytes + (int)length));
                 offset += RecordHeaderBytes + (int)length;
                 validEnd = offset;
             }
         }
 
-        _loadedCoverage = Convert.ToHexString(SHA256.HashData(content.AsSpan(0, checked((int)validEnd))));
+        _mainContent = content;
+        _loadedCoverage =Convert.ToHexString(SHA256.HashData(content.AsSpan(0, checked((int)validEnd))));
         if (validEnd == 0)
         {
             _file.SetLength(0);
@@ -1112,7 +1211,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                         return false;
                     }
 
-                    _retired.Add((BitConverter.ToUInt64(payload, 0), BitConverter.ToUInt64(payload, sizeof(ulong))));
+                    _retired.Add(BitConverter.ToUInt64(payload, 0));
                     return true;
 
                 default:

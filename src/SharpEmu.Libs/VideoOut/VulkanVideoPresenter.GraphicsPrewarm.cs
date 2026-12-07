@@ -77,7 +77,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ? items
                 : items.Where(static item => item is not PixelPrewarmItem).ToList();
             var recorded = pending.Count;
-            pending = [.. pending.Where(item => !list.IsRetired(item.Identity, _prewarmBuildKey))];
+            pending = [.. pending.Where(item => !list.IsRetired(item.Identity))];
             var retired = recorded - pending.Count;
             recorded = pending.Count;
             if (PrewarmBinarySkip && recorded != 0 && CompletedGraphicsPrewarm(list, buildStamp) is { Count: > 0 } completed)

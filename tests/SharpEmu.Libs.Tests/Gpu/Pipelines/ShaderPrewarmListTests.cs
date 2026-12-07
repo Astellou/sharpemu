@@ -89,20 +89,65 @@ public sealed class ShaderPrewarmListTests : IDisposable
     }
 
     [Fact]
-    public void ARetiredRecordStaysRetiredForItsBuildOnly()
+    public void ARetiredRecordStaysRetiredAcrossBuilds()
     {
         var build = ShaderPrewarmList.BuildKey("build-a");
-        var other = ShaderPrewarmList.BuildKey("build-b");
         using (var list = Open())
         {
             list.RetireRecord(0x1234, build);
             list.RetireRecord(0x1234, build);
-            Assert.True(list.IsRetired(0x1234, build));
+            Assert.True(list.IsRetired(0x1234));
         }
         using var reloaded = Open();
-        Assert.True(reloaded.IsRetired(0x1234, build));
-        Assert.False(reloaded.IsRetired(0x1234, other));
-        Assert.False(reloaded.IsRetired(0x5678, build));
+        Assert.True(reloaded.IsRetired(0x1234));
+        Assert.False(reloaded.IsRetired(0x5678));
+    }
+
+    [Fact]
+    public void ARetiredComputeRecordIsRemovedFromTheListAndNotRecordedAgain()
+    {
+        using (var list = Open())
+            CompileAtRuntime(list, BufferDescriptorWords.Format32UInt);
+
+        ComputePrewarmRecord retired;
+        ulong keptIdentity;
+        using (var list = Open())
+        {
+            var (seed, code) = Assert.Single(list.LoadedComputes());
+            var specialization = seed.Specialization.Clone();
+            specialization.SamplerDescriptorGroups.AddRange([0u, 0u]);
+            retired = new ComputePrewarmRecord
+            {
+                Hash = seed.Hash,
+                CodeSize = seed.CodeSize,
+                Address = seed.Address,
+                ContinuationAddressOffset = seed.ContinuationAddressOffset,
+                UserDataBase = seed.UserDataBase,
+                UserDataCount = seed.UserDataCount,
+                PushDataCursor = seed.PushDataCursor,
+                Info = seed.Info,
+                SystemRegisters = seed.SystemRegisters,
+                Specialization = specialization,
+            };
+            keptIdentity = ShaderPrewarmList.Identity(seed);
+            list.RecordCompute(code, retired);
+            list.RetireRecord(ShaderPrewarmList.Identity(retired), ShaderPrewarmList.BuildKey("build-a"));
+        }
+
+        var length = new FileInfo(Path.Combine(_directory, ShaderPrewarmList.FileName)).Length;
+        using (var pruned = Open())
+        {
+            // The kept record still shares the program's code.
+            var (record, _) = Assert.Single(pruned.LoadedComputes());
+            Assert.Equal(keptIdentity, ShaderPrewarmList.Identity(record));
+            Assert.True(new FileInfo(Path.Combine(_directory, ShaderPrewarmList.FileName)).Length < length);
+            var code = pruned.LoadedComputes()[0].Code;
+            pruned.RecordCompute(code, retired);
+        }
+
+        using var reloaded = Open();
+        Assert.Equal(keptIdentity, ShaderPrewarmList.Identity(Assert.Single(reloaded.LoadedComputes()).Record));
+        Assert.True(reloaded.IsRetired(ShaderPrewarmList.Identity(retired)));
     }
 
     private ShaderPrewarmList Open() => ShaderPrewarmList.Open(_directory) ?? throw new InvalidOperationException("The list did not open.");

@@ -139,7 +139,7 @@ internal static unsafe partial class VulkanVideoPresenter
             IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> pending = list.LoadedComputeStarts();
             var missingCode = list.LoadedComputeCount - pending.Count;
             var loaded = pending.Count;
-            pending = [.. pending.Where(item => !list.IsRetired(ShaderPrewarmList.Identity(item.Record), _prewarmBuildKey))];
+            pending = [.. pending.Where(item => !list.IsRetired(ShaderPrewarmList.Identity(item.Record)))];
             var retired = loaded - pending.Count;
             if (PrewarmLinked != "all")
             {
@@ -160,7 +160,7 @@ internal static unsafe partial class VulkanVideoPresenter
             IReadOnlyList<PipelinePrewarmItem> graphics = pipelines ? list.LoadedPipelines() : [];
             Interlocked.Add(ref _shaderPrewarmFailed, missingCode + pipelineCount - graphics.Count);
             loaded = graphics.Count;
-            graphics = [.. graphics.Where(item => !list.IsRetired(item.Identity, _prewarmBuildKey))];
+            graphics = [.. graphics.Where(item => !list.IsRetired(item.Identity))];
             retired += loaded - graphics.Count;
             var started = Stopwatch.GetTimestamp();
             if (pending.Count == 0 && graphics.Count == 0)
@@ -787,7 +787,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // The key of this build's prewarm stamp (ShaderPrewarmList.BuildKey).
         private ulong _prewarmBuildKey;
 
-        // A record the prewarm failed to build: this build's later prewarms skip it (ShaderPrewarmList.RetireRecord). A
+        // A record the prewarm failed to build: later prewarms skip it (ShaderPrewarmList.RetireRecord). A
         // failure while the prewarm stops says nothing about the record.
         private void RetirePrewarmRecord(ulong identity)
         {
