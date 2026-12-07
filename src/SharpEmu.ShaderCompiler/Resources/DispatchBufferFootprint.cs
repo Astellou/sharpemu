@@ -27,10 +27,14 @@ public static partial class DispatchBufferFootprint
 
         var instructions = program.Instructions.ToDictionary(instruction => instruction.Pc);
         var steps = 0;
+        var work = new Worklist();
         for (uint group = 0; group < dispatch.GroupsX; group++)
         {
             var groupSteps = 0;
-            var initial = new State(program.Instructions[0].Pc) { FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0 };
+            // The previous group's states no longer take part in deduplication.
+            work.ReleaseVisited();
+            var initial = work.Rent(program.Instructions[0].Pc);
+            initial.FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0;
             for (var index = 0; index < userData.Count; index++) initial.S[userDataBase + index] = Word.Of(userData[index]);
             void SystemRegister(uint? register, uint value)
             {
@@ -42,20 +46,16 @@ public static partial class DispatchBufferFootprint
             initial.S[126] = Word.Of(uint.MaxValue);
             initial.S[127] = Word.Of(dispatch.WaveSize == 64 ? uint.MaxValue : 0);
             initial.V[0] = new(0, dispatch.ThreadsX - 1);
-            var pending = new Stack<State>();
-            var visited = new HashSet<State>();
-            void Queue(State state)
+            if (!work.Queue(initial)) work.Release(initial);
+            while (work.Pending.TryPop(out var state))
             {
-                if (visited.Add(state)) pending.Push(state.Copy());
-            }
-            Queue(initial);
-            while (pending.TryPop(out var state))
-            {
+                // A state kept for deduplication must not be reused while its group runs.
+                var retained = false;
                 while (true)
                 {
                     // Groups have independent state. Bound each group and the entire background job separately.
                     if (++steps > 1_048_576 || ++groupSteps > 256_000) return false;
-                    if (visited.Count > 4096) return false;
+                    if (work.Visited.Count > 4096) return false;
                     if (!instructions.TryGetValue(state.Pc, out var instruction)) return false;
                     var next = instruction.Pc + (uint)instruction.Words.Count * 4;
                     var opcode = instruction.Opcode;
@@ -68,15 +68,15 @@ public static partial class DispatchBufferFootprint
                         var target = unchecked(instruction.Pc + 4 + (uint)((short)instruction.Words[0] * 4));
                         if (condition.Min <= want && condition.Max >= want)
                         {
-                            var taken = state.Copy();
+                            var taken = work.Copy(state);
                             taken.Pc = target;
                             if (opcode == "SCbranchExecz") taken.S[126] = taken.S[127] = Word.Of(0);
-                            Queue(taken);
+                            if (!work.Queue(taken)) work.Release(taken);
                         }
                         if (!condition.Exact || condition.Min != want)
                         {
                             state.Pc = next;
-                            Queue(state);
+                            retained = work.Queue(state);
                         }
                         // Both successors use the same deduplication. Continuing the fallthrough inline
                         // repeated entire loops when earlier arithmetic alternatives had already converged.
@@ -111,11 +111,12 @@ public static partial class DispatchBufferFootprint
                     }
                     else if (instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vopc)
                     {
-                        if (!Vector(state, instruction, next, Queue)) return false;
+                        if (!Vector(state, instruction, next, work)) return false;
                     }
                     else return false;
                     state.Pc = next;
                 }
+                if (!retained) work.Release(state);
             }
         }
         // A selected access can be unreachable for these inputs; its empty span needs no residency.
@@ -204,7 +205,7 @@ public static partial class DispatchBufferFootprint
         return true;
     }
 
-    private static bool Vector(State state, Gen5ShaderInstruction instruction, uint next, Action<State> queue)
+    private static bool Vector(State state, Gen5ShaderInstruction instruction, uint next, Worklist work)
     {
         var opcode = instruction.Opcode;
         if (opcode.StartsWith("VCmp", StringComparison.Ordinal))
@@ -271,10 +272,10 @@ public static partial class DispatchBufferFootprint
                 // Retain correlation through integer reciprocal/division sequences. An interval here would lose it.
                 for (var bits = first; bits < last; bits++)
                 {
-                    var alternative = state.Copy();
+                    var alternative = work.Copy(state);
                     alternative.Write(dest, Word.Of(bits));
                     alternative.Pc = next;
-                    queue(alternative);
+                    if (!work.Queue(alternative)) work.Release(alternative);
                 }
                 result = Word.Of(last);
                 break;
@@ -343,6 +344,46 @@ public static partial class DispatchBufferFootprint
         return true;
     }
 
+    // The pending and visited states of one evaluation. A proof explores every workgroup with thousands of
+    // 3 KB states; states no longer queued or kept for deduplication are reused instead of collected.
+    private sealed class Worklist
+    {
+        private readonly Stack<State> _free = new();
+        public Stack<State> Pending { get; } = new();
+        public HashSet<State> Visited { get; } = [];
+
+        public State Rent(uint pc)
+        {
+            if (!_free.TryPop(out var state)) return new State(pc);
+            state.Reset(pc);
+            return state;
+        }
+
+        public State Copy(State source)
+        {
+            if (!_free.TryPop(out var state)) return source.Copy();
+            state.CopyFrom(source);
+            return state;
+        }
+
+        // Keeps state for deduplication and queues a working copy. False when an equal state was already
+        // queued; the caller then still owns state.
+        public bool Queue(State state)
+        {
+            if (!Visited.Add(state)) return false;
+            Pending.Push(Copy(state));
+            return true;
+        }
+
+        public void Release(State state) => _free.Push(state);
+
+        public void ReleaseVisited()
+        {
+            foreach (var state in Visited) _free.Push(state);
+            Visited.Clear();
+        }
+    }
+
     private sealed class State(uint pc) : IEquatable<State>
     {
         public uint Pc = pc;
@@ -357,6 +398,16 @@ public static partial class DispatchBufferFootprint
             var copy = (State)MemberwiseClone();
             copy.S = (Word[])S.Clone(); copy.V = (Word[])V.Clone();
             return copy;
+        }
+        public void CopyFrom(State source)
+        {
+            Pc = source.Pc; Scc = source.Scc; FullHigh = source.FullHigh;
+            source.S.AsSpan().CopyTo(S); source.V.AsSpan().CopyTo(V);
+        }
+        public void Reset(uint pc)
+        {
+            Pc = pc; Scc = new(0, 1); FullHigh = 0;
+            S.AsSpan().Fill(Word.Unknown); V.AsSpan().Fill(Word.Unknown);
         }
         public Word Read(Gen5Operand operand) => operand.Kind switch
         {
