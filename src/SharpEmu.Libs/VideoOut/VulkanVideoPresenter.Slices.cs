@@ -16,6 +16,7 @@ using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using VkBuffer = Silk.NET.Vulkan.Buffer;
 
@@ -36,7 +37,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter _slicesSerial = new();
     private static readonly ThreadCounter _slicesInvalid = new();
     private static readonly string[] SegmentRefusalNames =
-        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries"];
+        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "heap_views"];
     private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
     private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
@@ -221,6 +222,9 @@ internal static unsafe partial class VulkanVideoPresenter
         return string.Join(",", reasons.OrderByDescending(reason => reason.Count).Select(reason => reason.Key.Replace(' ', '_') + ":" + reason.Count.ToString(System.Globalization.CultureInfo.InvariantCulture)));
     }
 
+    // One stage of a segment that reads set 1: its heap views are HeapViews[First..First+Count) of its segment's requests.
+    private readonly record struct SliceHeapStage(long Item, int First, int Count);
+
     private sealed class SliceRequests
     {
         public readonly List<BufferSliceUse> Buffers = new();
@@ -301,6 +305,14 @@ internal static unsafe partial class VulkanVideoPresenter
         // One clear entry per depth view with HTILE first acquired in the segment, and their keys for the join's image check.
         public readonly List<SliceDepthClear> DepthClears = new();
         public readonly List<(ResourceSlotIdentifier Image, ImageViewDescription View)> DepthClearKeys = new();
+        // The stages that read set 1, recorded with the view words of the last preparation of their heaps: the join prepares
+        // the heap for each again in stream order and keeps the segment only if the words are the same (JoinHeapStages).
+        public readonly List<SliceHeapStage> HeapStages = new();
+        public readonly List<BindlessHeapDescriptor> HeapViews = new();
+        public readonly List<uint> HeapWords = new();
+        // The buffer and image uses recorded before the last such stage: none may write a heap image.
+        public int HeapBufferPrefix;
+        public int HeapImagePrefix;
 
         public bool WritesRange(GuestSpan range)
         {
@@ -369,6 +381,11 @@ internal static unsafe partial class VulkanVideoPresenter
             NativeColorEntries.Clear();
             DepthClears.Clear();
             DepthClearKeys.Clear();
+            HeapStages.Clear();
+            HeapViews.Clear();
+            HeapWords.Clear();
+            HeapBufferPrefix = 0;
+            HeapImagePrefix = 0;
             FrontendTextures.Clear();
             LookupGeneration = 0;
             MetadataGeneration = 0;
@@ -846,6 +863,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 _segmentsKeptAcrossMaps.Increment();
             }
 
+            // First, as the render thread prepares the heap before an item's own images: an image the preparation finds or
+            // replaces is then seen by the image check below.
+            if (requests.HeapStages.Count != 0 && !JoinHeapStages(requests))
+            {
+                return RefuseSegment(9);
+            }
+
             // A copy may now target keys a later item in this segment sampled. Replay it in stream order.
             if (requests.GpuWordCopies is { } copies)
             {
@@ -1155,6 +1179,9 @@ internal static unsafe partial class VulkanVideoPresenter
         }
         private SliceSegment? _segment;
         private BufferSnapshot _buffers = BufferSnapshot.Empty;
+        private Presenter.HeapImageRanges? _heapCheckedRanges;
+        private int _heapCheckedBuffers;
+        private int _heapCheckedImages;
         private int _sliceDrawCount;
 
         bool IRenderingState.IsRendering => _renderingActive;
@@ -1181,6 +1208,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var depthClearMark = -1;
+                    var heapStageMark = -1;
+                    var heapViewMark = 0;
                     try
                     {
                         if (!_presenter._translation.CanRecordDeferred(slice.Items[index].Work!))
@@ -1204,6 +1233,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
                         segment ??= BeginSegment(index);
                         depthClearMark = segment.Requests.DepthClears.Count;
+                        heapStageMark = segment.Requests.HeapStages.Count;
+                        heapViewMark = segment.Requests.HeapViews.Count;
                         _itemSequence = slice.Items[index].Sequence;
                         if (slice.Items[index].Work is SharpEmu.Libs.Agc.AgcExports.GlobalBarrierWork)
                         {
@@ -1216,6 +1247,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
                         segment!.Count++;
                         NoteReadsVersion(segment.Requests, slice.Items[index].Work!);
+                        // The render thread runs an item that reads set 1 between global barriers; a later item of the segment
+                        // that writes an image the heap holds waits for its reads as it would.
+                        if (segment.Requests.HeapStages.Count != heapStageMark)
+                        {
+                            EndRendering();
+                            RequestGuestMemoryBarrier(GlobalMemoryBarrier);
+                        }
                     }
                     catch (SerialRequiredException serial)
                     {
@@ -1225,6 +1263,14 @@ internal static unsafe partial class VulkanVideoPresenter
                             var dropped = segment.Requests.DepthClears.Count - depthClearMark;
                             segment.Requests.DepthClears.RemoveRange(depthClearMark, dropped);
                             segment.Requests.DepthClearKeys.RemoveRange(depthClearMark, dropped);
+                        }
+
+                        if (heapStageMark >= 0 && segment!.Requests.HeapStages.Count > heapStageMark)
+                        {
+                            var requests = segment.Requests;
+                            requests.HeapStages.RemoveRange(heapStageMark, requests.HeapStages.Count - heapStageMark);
+                            requests.HeapViews.RemoveRange(heapViewMark, requests.HeapViews.Count - heapViewMark);
+                            requests.HeapWords.RemoveRange(heapViewMark * (int)HeapView.DwordCount, requests.HeapWords.Count - heapViewMark * (int)HeapView.DwordCount);
                         }
 
                         segment!.SerialReason = serial.Message;
@@ -1321,6 +1367,58 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
+        // A stage that reads set 1, recorded with the views of its heaps' last preparation (JoinHeapStages checks them). An image
+        // the heap holds that an earlier item of the segment wrote is refreshed on the render thread before the next read of
+        // set 1, so that stage is recorded there.
+        private void RecordHeapStage(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words)
+        {
+            if (!_presenter.TryPredictHeapViews(heaps, words))
+            {
+                throw Serial("bindless heap", resumable: true);
+            }
+
+            var requests = Requests;
+            var ranges = _presenter.CurrentHeapImageRanges;
+            if (!ReferenceEquals(ranges, _heapCheckedRanges))
+            {
+                _heapCheckedRanges = ranges;
+                _heapCheckedBuffers = 0;
+                _heapCheckedImages = 0;
+            }
+
+            for (; _heapCheckedBuffers < requests.Buffers.Count; _heapCheckedBuffers++)
+            {
+                var use = requests.Buffers[_heapCheckedBuffers];
+                if (use.Written && ranges.Overlaps(use.Address, use.Size))
+                {
+                    throw Serial("bindless heap image written", resumable: true);
+                }
+            }
+
+            for (; _heapCheckedImages < requests.Images.Count; _heapCheckedImages++)
+            {
+                var data = requests.Images[_heapCheckedImages].Request.Description.Data;
+                if (Presenter.WritesImage(requests.Images[_heapCheckedImages].Request.Role) && ranges.Overlaps(data.Address, data.Size))
+                {
+                    throw Serial("bindless heap image written", resumable: true);
+                }
+            }
+
+            requests.HeapStages.Add(new SliceHeapStage(_itemSequence, requests.HeapViews.Count, heaps.Length));
+            foreach (var heap in heaps)
+            {
+                requests.HeapViews.Add(heap);
+            }
+
+            foreach (var word in words)
+            {
+                requests.HeapWords.Add(word);
+            }
+
+            requests.HeapBufferPrefix = requests.Buffers.Count;
+            requests.HeapImagePrefix = requests.Images.Count;
+        }
+
         private SliceSegment BeginSegment(int first)
         {
             var segment = new SliceSegment(_presenter.RentSliceRequests()) { First = first };
@@ -1335,6 +1433,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _workerBuffer.RequestMemoryBarrier(GlobalMemoryBarrier);
             _hazards!.Reset();
             _workerBindings.Clear();
+            _heapCheckedBuffers = 0;
+            _heapCheckedImages = 0;
             _hasBoundDepth = false;
             _attachments.Clear();
             _workerQueryBlock = null;

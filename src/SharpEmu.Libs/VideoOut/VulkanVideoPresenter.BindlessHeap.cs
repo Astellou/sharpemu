@@ -1,8 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -398,6 +400,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly BindlessHeapViewTable _heapImageViews = new(BindlessHeap.CallRecordFirstIndex);
         private readonly BindlessHeapViewTable _heapSamplerViews = new(BindlessHeap.CallRecordFirstIndex);
         private Action<BindlessHeapViewTable.Region>? _heapRegionReleased;
+        // The view words (Word0 | Word1 << 32) each heap's run had when it was last prepared. A recording thread records a stage
+        // that reads set 1 with them; the join prepares the heap again and keeps the segment only if they are still the words.
+        private readonly ConcurrentDictionary<BindlessHeapDescriptor, ulong> _heapViewWords = new();
+        // The guest memory of the images the heap holds, for the check that a segment writes none before a stage reads set 1.
+        private volatile HeapImageRanges _heapImageRanges = HeapImageRanges.Empty;
+        private bool _heapImageRangesStale;
+        private readonly object _heapJoinPreparation = new();
+        private uint[] _heapJoinWords = [];
         // The entries of each view in record order, and when their records were last compared with the guest's.
         private sealed class HeapRegionEntries
         {
@@ -641,6 +651,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _heapEntriesByImage.Clear();
+            _heapViewWords.Clear();
+            _heapImageRanges = HeapImageRanges.Empty;
+            _heapImageRangesStale = false;
             _heapEntries.Clear();
             _heapRegionEntries.Clear();
             _heapRecordScans?.Clear();
@@ -749,6 +762,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 var view = region?.View ?? HeapView.None;
                 words[index * (int)HeapView.DwordCount] = view.Word0;
                 words[index * (int)HeapView.DwordCount + 1] = view.Word1;
+                var packed = view.Word0 | (ulong)view.Word1 << 32;
+                if (region is null)
+                {
+                    _heapViewWords.TryRemove(heap, out _);
+                }
+                else if (!_heapViewWords.TryGetValue(heap, out var known) || known != packed)
+                {
+                    _heapViewWords[heap] = packed;
+                }
+
                 if (region is null)
                 {
                     if (heap.Base != 0 && heap.Records != 0 && _heapReports++ < 16)
@@ -778,6 +801,188 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     ScanWrittenRecords(region, frame);
                 }
+            }
+
+            PublishHeapImageRanges();
+        }
+
+        // The view words a recording thread records a stage that reads set 1 with: those of each heap's last preparation, or
+        // false when a heap has none (its stage is recorded on the render thread).
+        internal bool TryPredictHeapViews(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words)
+        {
+            if (_heapSet.Handle == 0)
+            {
+                return false;
+            }
+
+            for (var index = 0; index < heaps.Length; index++)
+            {
+                if (!_heapViewWords.TryGetValue(heaps[index], out var packed))
+                {
+                    return false;
+                }
+
+                words[index * (int)HeapView.DwordCount] = (uint)packed;
+                words[index * (int)HeapView.DwordCount + 1] = (uint)(packed >> 32);
+            }
+
+            return true;
+        }
+
+        internal HeapImageRanges CurrentHeapImageRanges => _heapImageRanges;
+
+        private void PublishHeapImageRanges()
+        {
+            if (_heapImageRangesStale)
+            {
+                _heapImageRangesStale = false;
+                _heapImageRanges = HeapImageRanges.Build(_heapEntriesByImage.Keys);
+            }
+        }
+
+        // At the join of a segment whose stages read set 1: prepares the heap for each of them in stream order, as the render
+        // thread does before each item's own images, and keeps the segment only if every stage's views have the words it was
+        // recorded with and nothing the segment wrote before its last such stage is an image the heap holds (that image is
+        // refreshed between the items on the render thread). The preparation's effects are the ones the render thread would
+        // have before those items: a refused segment, recorded again here, finds the heap prepared.
+        private bool JoinHeapStages(SliceRequests requests)
+        {
+            try
+            {
+                var item = long.MinValue;
+                var views = CollectionsMarshal.AsSpan(requests.HeapViews);
+                var recorded = CollectionsMarshal.AsSpan(requests.HeapWords);
+                foreach (var stage in requests.HeapStages)
+                {
+                    if (stage.Item != item)
+                    {
+                        item = stage.Item;
+                        _heapPreparedFor = null;
+                        PrepareBindlessHeap(_heapJoinPreparation);
+                    }
+
+                    var count = stage.Count * (int)HeapView.DwordCount;
+                    if (_heapJoinWords.Length < count)
+                    {
+                        _heapJoinWords = new uint[Math.Max(count, 2 * _heapJoinWords.Length)];
+                    }
+
+                    var words = _heapJoinWords.AsSpan(0, count);
+                    WriteHeapViews(views.Slice(stage.First, stage.Count), words);
+                    if (!words.SequenceEqual(recorded.Slice(stage.First * (int)HeapView.DwordCount, count)))
+                    {
+                        return false;
+                    }
+                }
+            }
+            finally
+            {
+                _heapPreparedFor = null;
+            }
+
+            var ranges = _heapImageRanges;
+            if (ranges.IsEmpty)
+            {
+                return true;
+            }
+
+            var buffers = CollectionsMarshal.AsSpan(requests.Buffers)[..requests.HeapBufferPrefix];
+            foreach (ref readonly var use in buffers)
+            {
+                if (use.Written && ranges.Overlaps(use.Address, use.Size))
+                {
+                    return false;
+                }
+            }
+
+            var images = CollectionsMarshal.AsSpan(requests.Images)[..requests.HeapImagePrefix];
+            foreach (ref readonly var use in images)
+            {
+                if (WritesImage(use.Request.Role) && ranges.Overlaps(use.Request.Description.Data.Address, use.Request.Description.Data.Size))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        internal static bool WritesImage(ImageRole role) => role is ImageRole.ColorTarget or ImageRole.DepthTarget or ImageRole.StorageImage;
+
+        // The page ranges of the heap's images, sorted, with the furthest end up to each: an immutable snapshot recording threads
+        // read without a lock.
+        internal sealed class HeapImageRanges
+        {
+            public static readonly HeapImageRanges Empty = new([], [], []);
+            private readonly ulong[] _firsts;
+            private readonly ulong[] _ends;
+            private readonly ulong[] _furthestEnds;
+
+            private HeapImageRanges(ulong[] firsts, ulong[] ends, ulong[] furthestEnds)
+            {
+                _firsts = firsts;
+                _ends = ends;
+                _furthestEnds = furthestEnds;
+            }
+
+            public bool IsEmpty => _firsts.Length == 0;
+
+            public static HeapImageRanges Build(ICollection<CachedImage> images)
+            {
+                var pages = new (ulong First, ulong End)[images.Count];
+                var count = 0;
+                foreach (var image in images)
+                {
+                    var data = image.Description.Data;
+                    if (data.Size != 0)
+                    {
+                        pages[count++] = (data.Address / TrackerLayout.PageBytes, (data.Address + data.Size - 1) / TrackerLayout.PageBytes + 1);
+                    }
+                }
+
+                Array.Sort(pages, 0, count);
+                var firsts = new ulong[count];
+                var ends = new ulong[count];
+                var furthest = new ulong[count];
+                ulong reach = 0;
+                for (var index = 0; index < count; index++)
+                {
+                    firsts[index] = pages[index].First;
+                    ends[index] = pages[index].End;
+                    reach = Math.Max(reach, pages[index].End);
+                    furthest[index] = reach;
+                }
+
+                return new HeapImageRanges(firsts, ends, furthest);
+            }
+
+            // Page-granular, as the image cache's invalidation of a write is.
+            public bool Overlaps(ulong address, ulong size)
+            {
+                if (size == 0 || _firsts.Length == 0)
+                {
+                    return false;
+                }
+
+                var first = address / TrackerLayout.PageBytes;
+                var end = (address + size - 1) / TrackerLayout.PageBytes + 1;
+                int low = 0, high = _firsts.Length;
+                while (low < high)
+                {
+                    var middle = (low + high) >>> 1;
+                    if (_firsts[middle] < end) low = middle + 1;
+                    else high = middle;
+                }
+
+                for (var index = low - 1; index >= 0 && _furthestEnds[index] > first; index--)
+                {
+                    if (_ends[index] > first)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
             }
         }
 
@@ -1076,6 +1281,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private void ReleaseHeapRegion(BindlessHeapViewTable.Region region)
         {
             _heapRecordScans?.Remove(region);
+            _heapViewWords.TryRemove(region.Heap, out _);
             var sampler = region.Heap.Sampler;
             if (_heapRegionEntries.Remove(region, out var entries))
             {
@@ -1651,6 +1857,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 entries = [];
                 _heapEntriesByImage[image] = entries;
+                _heapImageRangesStale = true;
                 image.HeapChanged = _heapImageChanged;
             }
 
@@ -1692,6 +1899,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (entries.Count == 0)
             {
                 _heapEntriesByImage.Remove(image);
+                _heapImageRangesStale = true;
                 image.HeapChanged = null;
                 released = image.DeferredErase;
                 image.DeferredErase = null;
