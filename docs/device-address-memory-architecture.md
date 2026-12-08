@@ -106,6 +106,13 @@ registrations; a remap republishes the retired entries (`CoverDeviceAddressWindo
 restores the previous behavior for a same-binary comparison. The transition tests live in
 `GuestBufferUnmapCoverageTests`; the map-side transitions remain covered by `GuestGpuMemoryTests`.
 
+A first version republished per fault range and was reverted: in GTA VI it device-lost at the loading-to-gameplay
+transition twice (`vkQueueSubmit2(readback)` failed), while the same binary with `SHARPEMU_UNMAP_COVERAGE=0` reached
+gameplay. Adjacent fault windows of neighboring owners join into one range (`SpanSet` merges them), so a whole-range
+republish found no single owner, returned without rewriting any entry, and the zeroed pages faulted forever. The fix
+republishes per fault window and splits per owner, writing only the pages that are still uncovered; the fixed build
+reached gameplay with no device lost and no fault on readable memory (`guest=1`), the signature the broken runs showed.
+
 ### Phase 2: page-level publication and invalidation
 
 Create one common path for indirect device reads/writes to publish page ownership to `GuestBufferCache` and
