@@ -1,0 +1,151 @@
+<!--
+SPDX-FileCopyrightText: 2026 SharpEmu Emulator Project
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
+# Device-address guest-memory architecture
+
+## Goal
+
+Make guest buffer accesses whose final address is selected by shader data behave as ordinary guest-memory accesses.
+The host must preserve guest-visible memory contents, ordering, mapping changes and faults without requiring every
+buffer V# to be read and materialized on the CPU.
+
+This does **not** mean removing Vulkan descriptors everywhere. Images, samplers, texel/typed operations and host APIs
+which require a descriptor retain their existing materialization path. The target is the raw/scalar buffer and atomic
+path that can use physical storage buffer addresses.
+
+## Current implementation
+
+SharpEmu already has the following pieces.
+
+| Component | Current responsibility |
+| --- | --- |
+| `DeviceAddressPaging` | Defines the shared 16 KiB guest-page granularity and 48-bit guest address space. |
+| `GuestBufferCache` | Owns the page table (`BdaPageTableBuffer`), uploads entries when a cached buffer is registered, clears them on retirement, and tracks CPU/GPU dirty contents. |
+| `GuestGpuMemory` | Registers mapped guest spans and asks the buffer store to cover AMM mappings before their device-address accesses fault. |
+| `PrepareDeviceAddresses` | Prepares mappings and uploads before a device-address stage is submitted. It chooses bounded, windowed or full-span preparation. |
+| `ObtainDeviceAddressRanges` | Makes explicitly planned ranges resident and synchronizes their CPU contents before a stage uses them. |
+| shader device-descriptor lowering | Reads a runtime V# and then follows its address through the page table. |
+
+The incomplete part is ownership. A guest page-table entry currently points to an individually cached `GpuBuffer`, not a
+stable backing for the entire guest address space. Therefore an indirect V# can name a page the CPU did not enumerate.
+The full preparation fallback sweeps mapped spans to bring CPU-dirty cached pages up to date. That is correct, but costs
+CPU time and makes the experimental GPU V# policy slower in the measured GTA VI run.
+
+## Required invariants
+
+Every migration step must preserve these properties.
+
+1. A shader read observes the newest guest-visible bytes after the guest's required cache/synchronization operations.
+2. A shader write is discoverable by subsequent shader accesses, image aliases and CPU reads.
+3. A guest map, unmap or protection change cannot leave a page-table entry pointing at retired or reused Vulkan memory.
+4. An unmapped read resolves as the existing fault/zero behavior specifies; an unsupported written range remains an
+   explicit error, never fabricated success.
+5. CPU writes made after an upload are not overwritten by late GPU publication.
+6. Page-table updates, uploads and shader execution are ordered on the Vulkan queues that consume them.
+7. The cache may evict a page only after removing or redirecting its page-table entry and retiring all submissions that
+   can use it.
+8. Resource identity used for shader/pipeline caching remains independent of per-dispatch V# contents.
+
+## Access classes
+
+| Access | Long-term path | Reason it may keep a host descriptor |
+| --- | --- | --- |
+| raw buffer load/store | device address | none once page residency is available |
+| scalar buffer load | device address | none once page residency is available |
+| raw atomic | device address plus page dirty/write tracking | none once write tracking is complete |
+| formatted/texel buffer | descriptor initially | Vulkan format and bounds semantics |
+| image/sampler | descriptor or bindless heap | image layout, view and sampler state |
+| V# table itself | device address when safely loadable | it is ordinary guest memory |
+
+## Synchronization model
+
+The scheduler must regard an indirect device-address stage as a generic guest-memory reader and/or writer. It may use
+precise `DeviceAddressRanges` when they are complete, but a runtime V# makes the final buffer set unknown.
+
+For unknown accesses:
+
+- `DispatchChain` must end or conservatively order a chain around the stage. This is implemented by
+  `ShaderProgramInfo.UsesRuntimeBufferDescriptors`.
+- page-table writes and CPU uploads must complete before the shader reads the corresponding page;
+- GPU writes must mark the affected page ownership/dirty state before CPU reads, image use or conflicting dispatches;
+- the generic path must not infer safety merely because the V# table range itself does not overlap a writer.
+
+This is deliberately conservative until page-level read/write provenance can provide a complete and measured
+alternative.
+
+## Migration plan
+
+### Phase 0: correctness boundary
+
+Keep the host-bound V# path as the default. Mark runtime V# programs as non-enumerable for dispatch chaining and test
+both writer -> runtime reader and runtime reader -> writer orderings. This prevents missed hazards while preserving the
+existing policy switch for experimentation.
+
+Status: implemented locally; `DispatchChainTests` covers the two orderings.
+
+### Phase 1: persistent page coverage
+
+Make coverage an explicit page-state transition driven by guest map/unmap events, not by a per-dispatch full mapped-span
+sweep. A covered mapped page must have either:
+
+- a live backing buffer and page-table entry, or
+- an explicit unmapped/fault entry.
+
+The transition needs tests for map-before-queue-start, mapping while the GPU queue is active, unmap before queued work,
+and remapping a retired page. It must retain the current AMM policy until broader eager coverage is measured for memory
+and VRAM impact.
+
+Status: the unmap transition is implemented. `GuestGpuMemory.Unregister` calls
+`IGuestBufferStore.RetireDeviceAddressCoverage` after its queued work drained: the pages that lost their mapping stop
+being covered (`PageCoverage`), and the next BDA preparation zeroes their page-table entries on the render thread, so a
+device-address read of an unmapped page faults instead of returning a retired mapping's bytes. The owners keep their
+registrations; a remap republishes the retired entries (`CoverDeviceAddressWindows` and the fault pass call
+`RepublishRetiredCoverage`), so a surviving owner is reused instead of faulting forever. `SHARPEMU_UNMAP_COVERAGE=0`
+restores the previous behavior for a same-binary comparison. The transition tests live in
+`GuestBufferUnmapCoverageTests`; the map-side transitions remain covered by `GuestGpuMemoryTests`.
+
+### Phase 2: page-level publication and invalidation
+
+Create one common path for indirect device reads/writes to publish page ownership to `GuestBufferCache` and
+`IGuestImageCache`. The path must account for copies, CPU demand readback, image aliases and GPU-dirty ranges. Do not
+mark an entire mapped span dirty for a small known range; do not silently lose an unknown write.
+
+Required tests include CPU write -> indirect shader read, indirect shader write -> CPU read, indirect write -> image
+read, and unmap/reuse after an indirect write.
+
+### Phase 3: generic raw/scalar lowering
+
+Move eligible raw/scalar reads, then writes and atomics, to the device-address route. Each class needs shader tests,
+resource-materialization tests, page-table residency tests and dispatch hazard tests. Typed/format-sensitive accesses
+remain on the descriptor path until their Vulkan semantics are represented exactly.
+
+### Phase 4: incremental preparation
+
+Replace the full sweep for stages with unknown indirect reads by an incremental dirty-page upload set. It must be
+derived from the same page-state transitions as Phase 1, not from a best-effort cache. Keep bounded/windowed planning as
+an optimization only after it has the same observable results as the generic path.
+
+Measure separately: number of pages visited, bytes uploaded, page-table writes, residency changes, CPU preparation
+time, shader translation time, replay rate, GPU waits and total frame time. A lower CPU phase time alone is not a win.
+
+### Phase 5: policy promotion
+
+Enable each migrated access class only after native PS5 and GnmMode paths have been verified where they share the
+infrastructure, all focused tests pass, and an in-game comparison reports both rendering and performance. The policy
+must remain opt-in until then.
+
+## Explicit non-goals
+
+- Do not replace unsupported device-address instructions with zero/no-op results.
+- Do not use game IDs, shader hashes or guest addresses as eligibility workarounds.
+- Do not remove descriptor materialization for images or formatted operations before their Vulkan behavior is covered.
+- Do not claim a performance gain without same-binary, warm-cache measurements.
+
+## Evidence still required
+
+- Whether the GTA VI dark image is entirely a missing dispatch barrier or also exposes stale page publication.
+- Whether persistent coverage of all mapped GPU spans is acceptable for VRAM, buffer count and retirement pressure.
+- The smallest page-level provenance representation that reduces conservative barriers without missing aliasing.
+- Whether compact device-descriptor lowering reduces the measured SPIR-V and driver compilation cost.
