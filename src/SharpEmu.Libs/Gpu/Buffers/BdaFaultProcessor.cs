@@ -547,7 +547,6 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (_cache.CanReadGuest(start, size))
                 {
                     _ = _cache.FindBuffer(start, size);
-                    _cache.RepublishRetiredCoverage(start, size);
                 }
                 else
                 {
@@ -556,7 +555,6 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                         if (window.Address >= start && window.End <= start + size)
                         {
                             _ = _cache.FindBuffer(window.Address, window.Size);
-                            _cache.RepublishRetiredCoverage(window.Address, window.Size);
                         }
                     }
                 }

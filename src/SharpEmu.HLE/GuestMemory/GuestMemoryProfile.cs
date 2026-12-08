@@ -19,7 +19,6 @@ public static class GuestMemoryProfile
         UnregisterBuffers,
         UnregisterImages,
         UnregisterSpans,
-        UnregisterCoverage,
         UnregisterPermissions,
         Reservation,
         ReservationSearch,

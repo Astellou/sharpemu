@@ -665,9 +665,6 @@ public sealed class GuestGpuMemory : IDisposable
                 }
             }
 
-            using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterCoverage))
-                Buffers?.RetireDeviceAddressCoverage(address, size);
-
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterPermissions))
                 _pages.Permissions.Clear(address, size);
             GuestGpuMemoryHook.Trace(address, size, "unmap-complete");
