@@ -1364,37 +1364,67 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
-        var identifier = _registry.FindContainingBuffer(address, size);
-        if (!identifier.IsValid)
+        // A fault window can still span owners when buffers sit end to end: each owner republishes only the pages it
+        // holds and only the pages an unmap retired, so a remap that re-covered part of the range keeps its entries.
+        var republished = false;
+        for (var index = _registry.FindFirstOverlappingIndex(address);
+             index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < address + size;
+             index++)
         {
-            return false;
+            var ownerAddress = _registry.GetRegisteredAddress(index);
+            var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+            var start = Math.Max(ownerAddress, address);
+            var end = Math.Min(ownerAddress + buffer.Size, address + size);
+            if (!PageOwnerTable.TryGetPageRange(start, end - start, out var firstPage, out var lastExclusive))
+            {
+                continue;
+            }
+
+            var ownerFirstPage = ownerAddress >> PageOwnerTable.PageBits;
+            var runStart = 0UL;
+            var runPages = 0UL;
+            for (var page = firstPage; page < lastExclusive; page++)
+            {
+                var pageAddress = page << PageOwnerTable.PageBits;
+                if (_bufferPages.IsCovered(pageAddress, CachingPageSize))
+                {
+                    AppendRun();
+                    continue;
+                }
+
+                if (runPages == 0)
+                {
+                    runStart = page;
+                }
+
+                runPages++;
+            }
+
+            AppendRun();
+
+            void AppendRun()
+            {
+                if (runPages == 0)
+                {
+                    return;
+                }
+
+                _sparseTable?.Cover(runStart * sizeof(ulong), runPages * sizeof(ulong));
+                var addresses = new ulong[runPages];
+                for (ulong page = 0; page < runPages; page++)
+                {
+                    addresses[page] = buffer.DeviceAddress + ((runStart - ownerFirstPage + page) << CachingPageBits);
+                }
+
+                WriteDataBuffer(_bdaPageTable, runStart * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
+                _bufferPages.Set(runStart << PageOwnerTable.PageBits, runPages << PageOwnerTable.PageBits, covered: true);
+                _registrationGeneration++;
+                republished = true;
+                runPages = 0;
+            }
         }
 
-        var buffer = _registry.GetBuffer(identifier);
-        var start = Math.Max(buffer.CpuAddress, address);
-        var end = Math.Min(buffer.CpuAddress + buffer.Size, address + size);
-        if (_bufferPages.IsCovered(start, end - start))
-        {
-            return true;
-        }
-
-        if (!PageOwnerTable.TryGetPageRange(start, end - start, out var firstPage, out var lastExclusive))
-        {
-            return true;
-        }
-
-        var sizePages = lastExclusive - firstPage;
-        _sparseTable?.Cover(firstPage * sizeof(ulong), sizePages * sizeof(ulong));
-        var addresses = new ulong[sizePages];
-        for (ulong page = 0; page < sizePages; page++)
-        {
-            addresses[page] = buffer.DeviceAddress + (page << CachingPageBits);
-        }
-
-        WriteDataBuffer(_bdaPageTable, firstPage * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
-        _bufferPages.Set(start, end - start, covered: true);
-        _registrationGeneration++;
-        return true;
+        return republished;
     }
 
     // Uploads every mapped range before a BDA draw; the fault pass runs at the next collection.

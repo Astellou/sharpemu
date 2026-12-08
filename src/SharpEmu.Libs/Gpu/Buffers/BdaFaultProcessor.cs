@@ -544,10 +544,18 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 }
 
                 // Adjacent fault ranges of two mappings join into a range one read cannot cover; each keeps its own buffer.
+                // The republish splits by window: a joined range spans owners no single buffer backs, and a whole-range
+                // republish would skip every page of it.
                 if (_cache.CanReadGuest(start, size))
                 {
                     _ = _cache.FindBuffer(start, size);
-                    _cache.RepublishRetiredCoverage(start, size);
+                    foreach (var window in _faultWindows)
+                    {
+                        if (window.Address >= start && window.End <= start + size)
+                        {
+                            _cache.RepublishRetiredCoverage(window.Address, window.Size);
+                        }
+                    }
                 }
                 else
                 {
