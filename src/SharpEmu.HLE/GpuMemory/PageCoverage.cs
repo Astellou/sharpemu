@@ -18,6 +18,36 @@ public sealed class PageCoverage
 
     public bool Complete { get; private set; } = true;
 
+    // Whether every page of the range is covered. A range outside the tracked space is not.
+    public bool IsCovered(ulong vaddr, ulong size)
+    {
+        if (size == 0 || !new GuestSpan(vaddr, size).IsValid)
+        {
+            return false;
+        }
+
+        var end = vaddr + size;
+        var last = (end - 1) / TrackerLayout.BlockBytes;
+        for (var index = vaddr / TrackerLayout.BlockBytes; index <= last; index++)
+        {
+            if ((_blockMask[index / 64] & (1UL << (int)(index % 64))) == 0)
+            {
+                return false;
+            }
+
+            var blockStart = index * TrackerLayout.BlockBytes;
+            var first = (int)((Math.Max(vaddr, blockStart) - blockStart) / TrackerLayout.PageBytes);
+            var stop = (int)((Math.Min(end, blockStart + TrackerLayout.BlockBytes) - blockStart + TrackerLayout.PageBytes - 1) / TrackerLayout.PageBytes);
+            var block = _blocks[index];
+            if (block is null || !block.Pages.AllInRange(first, stop))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     internal ulong BlockWord(int word) => _blockMask[word];
 
     internal Block? BlockAt(ulong block) => _blocks[block];
