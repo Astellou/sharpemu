@@ -33,6 +33,13 @@ public interface IGuestBufferStore
     {
     }
 
+    // On the GPU queue, after a guest range was unmapped and its queued work drained: the page-table entries of pages
+    // that lost their mapping stop publishing their owner, so a device-address read of an unmapped page faults instead
+    // of returning a retired mapping's bytes. The owners keep their registrations; a remap republishes its entries.
+    void RetireDeviceAddressCoverage(ulong address, ulong size)
+    {
+    }
+
     // True for current CPU data or an untracked range; false when required recovery fails.
     bool TrySynchronizeCpuRead(ulong address, ulong size) => DownloadToCpu(address, size);
 }

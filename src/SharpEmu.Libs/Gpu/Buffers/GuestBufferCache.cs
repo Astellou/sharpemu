@@ -1212,9 +1212,189 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 _ = FindBuffer(cursor, stop - cursor);
                 Interlocked.Increment(ref CoverageOwners);
             }
+            else
+            {
+                // The owner survived an unmap: republish the entries the unmap retired.
+                _ = RepublishRetiredCoverage(cursor, stop - cursor);
+            }
 
             cursor = stop;
         }
+    }
+
+    // SHARPEMU_UNMAP_COVERAGE=0 keeps a page-table entry pointing at its owner after the guest unmaps it: an unmapped
+    // device-address read returns the stale bytes until the collection retires the owner (the behavior before the unmap
+    // transition existed).
+    internal static bool RetireUnmappedCoverage { get; set; } =
+        !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_UNMAP_COVERAGE"), "0", StringComparison.Ordinal);
+
+    public static long RetiredCoveragePages;
+
+    private readonly object _retiredCoverageLock = new();
+    private readonly List<(ulong FirstPage, ulong Pages)> _pendingRetiredPages = [];
+
+    // The unmapped range's pages that lost their mapping stop being covered, and their entries wait for the next BDA
+    // preparation to zero them: the flush runs on the render thread, where a command buffer is recording.
+    void IGuestBufferStore.RetireDeviceAddressCoverage(ulong address, ulong size)
+    {
+        if (!RetireUnmappedCoverage || size == 0 || GpuMemory is not { } memory || !IsValidRange(address, size))
+        {
+            return;
+        }
+
+        var end = address + size;
+        for (var index = _registry.FindFirstOverlappingIndex(address); index < _registry.RegisteredCount; index++)
+        {
+            var ownerAddress = _registry.GetRegisteredAddress(index);
+            if (ownerAddress >= end)
+            {
+                break;
+            }
+
+            var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+            var start = Math.Max(ownerAddress, address);
+            var stop = Math.Min(ownerAddress + buffer.Size, end);
+            if (!PageOwnerTable.TryGetPageRange(start, stop - start, out var firstPage, out var lastExclusive))
+            {
+                continue;
+            }
+
+            // Only a page the guest can no longer read in one piece loses its entry; a page at the edge of the unmap
+            // keeps publishing the bytes its remaining span still backs.
+            var runStart = 0UL;
+            var runPages = 0UL;
+            for (var page = firstPage; page < lastExclusive; page++)
+            {
+                var pageAddress = page << PageOwnerTable.PageBits;
+                var stillPublished = memory.TryGetSpan(pageAddress, out _, out var spanEnd) && spanEnd >= pageAddress + CachingPageSize &&
+                    _guest.CanRead(pageAddress, CachingPageSize);
+                if (stillPublished)
+                {
+                    AppendRun();
+                    continue;
+                }
+
+                if (runPages == 0)
+                {
+                    runStart = page;
+                }
+
+                runPages++;
+            }
+
+            AppendRun();
+
+            void AppendRun()
+            {
+                if (runPages == 0)
+                {
+                    return;
+                }
+
+                _bufferPages.Set(runStart << PageOwnerTable.PageBits, runPages << PageOwnerTable.PageBits, covered: false);
+                lock (_retiredCoverageLock)
+                {
+                    _pendingRetiredPages.Add((runStart, runPages));
+                }
+
+                runPages = 0;
+            }
+        }
+    }
+
+    // Zeroes the entries an unmap retired, skipping the pages a remap republished in the meantime.
+    private void FlushRetiredCoverage()
+    {
+        (ulong FirstPage, ulong Pages)[] pending;
+        lock (_retiredCoverageLock)
+        {
+            if (_pendingRetiredPages.Count == 0)
+            {
+                return;
+            }
+
+            pending = _pendingRetiredPages.ToArray();
+            _pendingRetiredPages.Clear();
+        }
+
+        foreach (var (firstPage, pages) in pending)
+        {
+            var runStart = 0UL;
+            var runPages = 0UL;
+            for (var page = firstPage; page < firstPage + pages; page++)
+            {
+                var pageAddress = page << PageOwnerTable.PageBits;
+                if (_bufferPages.IsCovered(pageAddress, CachingPageSize))
+                {
+                    AppendRun();
+                    continue;
+                }
+
+                if (runPages == 0)
+                {
+                    runStart = page;
+                }
+
+                runPages++;
+            }
+
+            AppendRun();
+
+            void AppendRun()
+            {
+                if (runPages == 0)
+                {
+                    return;
+                }
+
+                _bdaPageTable.Fill(runStart * sizeof(ulong), runPages * sizeof(ulong), 0);
+                Interlocked.Add(ref RetiredCoveragePages, (long)runPages);
+                runPages = 0;
+            }
+        }
+    }
+
+    // Rewrites the page-table entries an unmap retired when its pages are readable again: the owner survived, so only
+    // its entries make the remapped pages reachable. The caller guarantees the range is mapped and readable. Returns
+    // false when no single owner holds the range.
+    internal bool RepublishRetiredCoverage(ulong address, ulong size)
+    {
+        if (size == 0 || !IsValidRange(address, size))
+        {
+            return false;
+        }
+
+        var identifier = _registry.FindContainingBuffer(address, size);
+        if (!identifier.IsValid)
+        {
+            return false;
+        }
+
+        var buffer = _registry.GetBuffer(identifier);
+        var start = Math.Max(buffer.CpuAddress, address);
+        var end = Math.Min(buffer.CpuAddress + buffer.Size, address + size);
+        if (_bufferPages.IsCovered(start, end - start))
+        {
+            return true;
+        }
+
+        if (!PageOwnerTable.TryGetPageRange(start, end - start, out var firstPage, out var lastExclusive))
+        {
+            return true;
+        }
+
+        var sizePages = lastExclusive - firstPage;
+        _sparseTable?.Cover(firstPage * sizeof(ulong), sizePages * sizeof(ulong));
+        var addresses = new ulong[sizePages];
+        for (ulong page = 0; page < sizePages; page++)
+        {
+            addresses[page] = buffer.DeviceAddress + (page << CachingPageBits);
+        }
+
+        WriteDataBuffer(_bdaPageTable, firstPage * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
+        _bufferPages.Set(start, end - start, covered: true);
+        _registrationGeneration++;
+        return true;
     }
 
     // Uploads every mapped range before a BDA draw; the fault pass runs at the next collection.
@@ -1367,6 +1547,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("bda");
         }
 
+        FlushRetiredCoverage();
+
         var traceAddress = GuestGpuMemoryHook.TraceAddress;
         var traceCovered = false;
         if (traceAddress != 0)
@@ -1456,6 +1638,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             throw SubmissionScheduler.ReadOnlyViolation("bda");
         }
+
+        FlushRetiredCoverage();
 
         var state = FullBdaState(mapping);
         TouchDeviceAddressBuffers(spans, state);
