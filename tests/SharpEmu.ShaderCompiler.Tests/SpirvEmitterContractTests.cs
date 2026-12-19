@@ -196,15 +196,22 @@ public sealed class SpirvEmitterContractTests
         var main = Assert.Single(inspected.Names, p => p.Value == "main").Key;
         var pageTable = Assert.Single(inspected.Names, p => p.Value == "deviceAddressPageTable").Key;
 
-        // One device store is main's; the other is the body's, in a DontInline function that main calls from both sites.
+        // Main's GlobalStoreDword and the body's BufferStoreDword make their one device store through the shared
+        // single-dword store function, which resolves the address itself; the body is a DontInline function that main
+        // calls from both sites.
         const uint dontInline = 2;
         var devicePointers = instructions.Where(i => i.Op == SpirvOp.ConvertUToPtr).Select(i => i.Words[1]).ToHashSet();
-        var deviceStores = instructions.Where(i => i.Op == SpirvOp.Store && devicePointers.Contains(i.Words[0])).ToArray();
-        Assert.Contains(deviceStores, i => i.Function == main);
-        var outlined = Assert.Single(deviceStores, i => i.Function != main).Function;
-        Assert.Contains(instructions, i => i.Op == SpirvOp.Function && i.Words[1] == outlined && i.Words[2] == dontInline);
+        var storeFunction = Assert.Single(instructions, i => i.Op == SpirvOp.Store && devicePointers.Contains(i.Words[0])).Function;
+        Assert.NotEqual(main, storeFunction);
+        Assert.Contains(instructions, i => i.Op == SpirvOp.Function && i.Words[1] == storeFunction && i.Words[2] == dontInline);
+        Assert.Equal(1, instructions.Count(i => i.Function == main && i.Op == SpirvOp.FunctionCall && i.Words[2] == storeFunction));
+        var outlined = Assert.Single(instructions.Where(i => i.Op == SpirvOp.FunctionCall && i.Function == main && i.Words[2] != storeFunction)
+            .Select(i => i.Words[2]).Distinct());
         Assert.Equal(2, instructions.Count(i => i.Function == main && i.Op == SpirvOp.FunctionCall && i.Words[2] == outlined));
-        foreach (var function in new[] { main, outlined })
+        Assert.Contains(instructions, i => i.Function == outlined && i.Op == SpirvOp.FunctionCall && i.Words[2] == storeFunction);
+        // The functions that resolve device addresses each read the page table's length themselves.
+        var loadFunction = Assert.Single(inspected.Names, p => p.Value == "loadDeviceDword").Key;
+        foreach (var function in new[] { storeFunction, loadFunction })
             Assert.Contains(instructions, i => i.Function == function && i.Op == SpirvOp.ArrayLength && i.Words[2] == pageTable);
 
         // An id defined in a function is used only in that function.

@@ -175,6 +175,51 @@ Enable each migrated access class only after native PS5 and GnmMode paths have b
 infrastructure, all focused tests pass, and an in-game comparison reports both rendering and performance. The policy
 must remain opt-in until then.
 
+Status (verified for the migrated classes — reads, raw stores, atomics — through the shared infrastructure):
+`SharpEmu.GnmMode` references only Core; the PS4 path reaches the same `ShaderProgramCache`/`ShaderResourcePlan`
+planning through the shared `GpuCommandInterpreter` → `RenderExecutor` host, so a migrated class changes both modes.
+With `SHARPEMU_GPU_BUFFER_DESCRIPTORS=1`: the ShaderCompiler suite is 2410/2411 (the helpers pin
+`bufferDescriptorsOnDevice: false` for their host-plan pins, the device route keeps its dedicated tests), the Gnm,
+DeviceAddress, GuestBuffer, EagerReadback and GpuMemory sets 945/945, Pipelines 686/687, and the full Libs suite
+reports the 29 pre-existing failures plus one understood difference:
+`ComputeRejectionPolicyTests.FailedResourceReadsRemainFatalWithSkippingEnabled` — under the device plan the V# load is
+no longer a host read, so the host materialization guard cannot fire; an unmapped descriptor pointer resolves through
+the page table like any generic access (zero read, branched around), which is the migrated semantics. In GTA VI, a
+same-build A/B over two ~15-minute runs per side (`SHARPEMU_PROFILE_RENDER=1`, 30 s windows, pad-driven): 0 device
+lost and 0 slice failures in all four runs; the same intro and cutscene render in both configurations
+(`phase5-base-ingame.png`, `phase5-dev-ingame.png`); mean of the last 20 in-game windows 3.50 fps host plan
+(3.39, 3.62) versus 3.22 fps device plan (3.24, 3.20), a consistent ~8% frame cost in this stage; per-window host
+components average lower on the device path in both pairs (DescriptorPreparation 7.25 → 6.39 ms,
+DrawResourcePreparation 0.99 → 0.71 ms, BufferCacheLookup 1.66 → 1.50 ms). The policy therefore stays opt-in pending
+a user decision on the default flip: the promotion changes the host fatal-rejection semantics above and trades a
+measured frame cost for consistently lower host-side work in this pair set.
+
+Shader-side lowering cost (option 2, measured before promotion): the store path was brought to the load path's shape —
+`StoreDeviceDwordRange` resolves a range's first and last pages once and marks the pages it touches once, and compact
+programs call shared DontInline `storeDeviceDword`/`storeDeviceDwords{2..16}` functions instead of inlining page
+lookups, per-dword stores and write marks at every store. On the representative compute probe
+(`DeviceLoweringCostProbe`) the device plan went 9869 → 9470 SPIR-V words in the branchy form and 4343 → 4264 in the
+compact form (one store site; the shared form's saving grows with the store count). In-game, a third A/B pair on the
+same stage (`gpuvs-vibe-p5s-base/dev.log`, 0 device lost, 0 slice failures) did not close the gap: 3.65 fps host plan
+versus 3.22 device plan. Per-frame GPU work is equal in both (the heaviest pipeline interval averages 0.35 ms in
+both); the difference is host-side: GpuCompletionWait +22.6 ms/frame, CommandStream +13.1 ms/frame and
+CommandDispatchTranslation +8.9 ms/frame on the device path, while DescriptorPreparation stays slightly lower
+(22.4 → 21.2 ms/frame). The remaining cost is therefore not the shader lowering but the per-submission handling the
+device path adds — the prime suspect is the write-bitmap scan and the page downloads it triggers
+(`BdaFaultProcessor`), which run per submission tick once device stores mark pages.
+
+Root cause of the remaining host cost (per-submission sweeps, measured on the same pair): a program that reads a
+device descriptor is unbounded and unwindowed by construction (`DeviceAddressRangePlanner.Plan` clears both on
+`memory.DeviceDescriptor`), so every slice that binds one runs a full BDA sweep of all mapped memory before its
+submission. Per 30-second interval the device path runs 29,200 sweeps against the host plan's 12,100 (2.4x), for the
+same cost per sweep (~160 µs): sweep walk 3.8 s versus 1.6 s of host time, sweep re-protection of 12.4M guest pages
+versus 5.3M, and 15.3 GB versus 7.3 GB of sweep uploads. That is the ~24 ms/frame of extra host work the pair shows
+(300 slices per frame at ~160 µs), plus the completion waits the extra uploads cause. Reducing it means either
+accepting the conservative boundary sync as the cost of the architecture (the current design), widening the windowed
+or bounded paths to descriptor programs (unsound: the pointers a descriptor yields are unplannable), or pointing the
+page table at the guest memory itself for reads so uploads are not needed before reads (zero-copy reads; a redesign
+of the cache's read path).
+
 ## Explicit non-goals
 
 - Do not replace unsupported device-address instructions with zero/no-op results.

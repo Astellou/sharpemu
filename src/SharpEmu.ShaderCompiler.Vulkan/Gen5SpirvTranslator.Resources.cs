@@ -1355,6 +1355,12 @@ public static partial class Gen5SpirvTranslator
 
         private void StoreDeviceDword(uint address64, uint value, uint allowed)
         {
+            if (UsesSharedDeviceStores)
+            {
+                CallDeviceStoreDword(address64, allowed, value);
+                return;
+            }
+
             var (pointer, valid) = ResolveDeviceAddress(address64);
             EmitConditional(LogicalAnd(allowed, valid), () =>
             {
@@ -1618,14 +1624,88 @@ public static partial class Gen5SpirvTranslator
             return values;
         }
 
-        private void StoreDeviceBufferWord(uint baseAddress, uint size64, uint byteOffset, uint value)
+        // Consecutive aligned dwords of one element or scalar store through the page table. A range of at most 16 dwords
+        // lies in one page or straddles two, so it resolves its first and last dword only, as LoadDeviceDwordRange's loads
+        // do. A dword that is not allowed is not stored, and its pages are marked only for the dwords that are.
+        private void StoreDeviceDwordRange(uint address64, IReadOnlyList<uint> allowed, IReadOnlyList<uint> values)
+        {
+            var count = allowed.Count;
+            if (count != values.Count)
+            {
+                throw new ArgumentException("a device dword range stores one value per allowed dword", nameof(values));
+            }
+
+            if (count is < 1 or > 16)
+            {
+                throw new ArgumentOutOfRangeException(nameof(allowed), "a device dword range holds 1 to 16 dwords");
+            }
+
+            if (count == 1)
+            {
+                StoreDeviceDword(address64, values[0], allowed[0]);
+                return;
+            }
+
+            // The whole range through one shared function per range length, which holds the form below.
+            if (UsesSharedDeviceRanges && !_emittingDeviceStore)
+            {
+                CallDeviceStoreDwordRange(address64, allowed, values);
+                return;
+            }
+
+            // The page offset of the first dword decides which dwords lie in its page: dword i does when
+            // pageOffset + 4i < PageSize, tested as pageOffset < PageSize - 4i (both terms are below the page size).
+            var pageOffset = Narrow(And64(address64, ULong(DeviceAddressPageSize - 1)));
+            var firstPage = new uint[count];
+            var firstAllowed = allowed[0];
+            var lastAllowed = _module.ConstantBool(false);
+            firstPage[0] = _module.ConstantBool(true);
+            for (var index = 1; index < count; index++)
+            {
+                firstPage[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType,
+                    pageOffset, UInt((uint)DeviceAddressPageSize - (uint)index * sizeof(uint)));
+                firstAllowed = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, firstAllowed, LogicalAnd(allowed[index], firstPage[index]));
+                lastAllowed = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, lastAllowed, LogicalAnd(allowed[index], LogicalNot(firstPage[index])));
+            }
+
+            var (firstPointer, firstMapped) = ResolveDeviceAddress(address64);
+            var lastAddress = IAdd64(address64, ULong((ulong)(count - 1) * sizeof(uint)));
+            var (lastPointer, lastMapped) = ResolveDeviceAddress(lastAddress);
+            // Dword i is its page's base + 4i; the last page's base is its pointer moved back to dword 0.
+            var lastBase = ISub64(lastPointer, ULong((ulong)(count - 1) * sizeof(uint)));
+            for (var index = 0; index < count; index++)
+            {
+                var pointer = index == 0
+                    ? firstPointer
+                    : IAdd64(_module.AddInstruction(SpirvOp.Select, _ulongType, firstPage[index], firstPointer, lastBase),
+                        ULong((ulong)index * sizeof(uint)));
+                var mapped = index == 0
+                    ? firstMapped
+                    : _module.AddInstruction(SpirvOp.Select, _boolType, firstPage[index], firstMapped, lastMapped);
+                EmitConditional(LogicalAnd(allowed[index], mapped), () =>
+                    _module.AddStatement(SpirvOp.Store, DeviceWordPointer(pointer), values[index], 2u, 4u));
+            }
+
+            // The pages the store touches, marked once each: the write mark is a page bit, so marking the range's first
+            // and last dword's pages covers every dword between them as the marks per dword do.
+            EmitConditional(LogicalAnd(firstAllowed, firstMapped), () => MarkDeviceAddressWrite(address64));
+            EmitConditional(LogicalAnd(lastAllowed, lastMapped), () => MarkDeviceAddressWrite(lastAddress));
+        }
+
+        private void StoreDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint> values)
         {
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
-            var inRange = IsDeviceBufferByteRangeInRange(size64, alignedOffset, sizeof(uint));
             var address = And64(
                 IAdd64(baseAddress, Widen(alignedOffset)),
                 ULong(DeviceAddressMask & ~3ul));
-            EmitConditional(inRange, () => StoreDeviceDword(address, value, _module.ConstantBool(true)));
+            var inRange = new uint[count];
+            for (var index = 0; index < count; index++)
+            {
+                var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
+                inRange[index] = IsDeviceBufferByteRangeInRange(size64, dwordOffset, sizeof(uint));
+            }
+
+            StoreDeviceDwordRange(address, inRange, values);
         }
 
         private uint LoadDeviceDescriptorBufferWord(uint descriptor, uint byteOffset)
@@ -1961,13 +2041,15 @@ public static partial class Gen5SpirvTranslator
                         return;
                     }
 
+                    var values = new uint[control.DwordCount];
+                    var dwordAllowed = new uint[control.DwordCount];
                     for (uint index = 0; index < control.DwordCount; index++)
                     {
-                        StoreDeviceDword(
-                            index == 0 ? address : IAdd64(address, ULong((ulong)index * sizeof(uint))),
-                            LoadV(control.SourceVectorRegister + index),
-                            allowed);
+                        values[index] = LoadV(control.SourceVectorRegister + index);
+                        dwordAllowed[index] = allowed;
                     }
+
+                    StoreDeviceDwordRange(address, dwordAllowed, values);
                 });
                 return true;
             }
@@ -2066,13 +2148,25 @@ public static partial class Gen5SpirvTranslator
             void Global()
             {
                 var aligned = And64(address, ULong(~3ul));
+                if (store)
+                {
+                    var values = new uint[control.DwordCount];
+                    var dwordAllowed = new uint[control.DwordCount];
+                    var allowed = _module.ConstantBool(true);
+                    for (uint index = 0; index < control.DwordCount; index++)
+                    {
+                        values[index] = LoadV(control.SourceVectorRegister + index);
+                        dwordAllowed[index] = allowed;
+                    }
+
+                    StoreDeviceDwordRange(aligned, dwordAllowed, values);
+                    return;
+                }
+
                 for (uint index = 0; index < control.DwordCount; index++)
                 {
                     var dwordAddress = index == 0 ? aligned : IAdd64(aligned, ULong((ulong)index * sizeof(uint)));
-                    if (store)
-                        StoreDeviceDword(dwordAddress, LoadV(control.SourceVectorRegister + index), _module.ConstantBool(true));
-                    else
-                        StoreV(control.DestinationVectorRegister + index, LoadDeviceDword(dwordAddress));
+                    StoreV(control.DestinationVectorRegister + index, LoadDeviceDword(dwordAddress));
                 }
             }
 
@@ -2398,13 +2492,15 @@ public static partial class Gen5SpirvTranslator
                         return;
                     }
 
+                    var values = new uint[control.DwordCount];
+                    var dwordAllowed = new uint[control.DwordCount];
                     for (uint index = 0; index < control.DwordCount; index++)
                     {
-                        StoreDeviceDword(
-                            index == 0 ? address : IAdd64(address, ULong((ulong)index * sizeof(uint))),
-                            LoadV(control.VectorData + index),
-                            InRange(index));
+                        values[index] = LoadV(control.VectorData + index);
+                        dwordAllowed[index] = InRange(index);
                     }
+
+                    StoreDeviceDwordRange(address, dwordAllowed, values);
                 });
                 return true;
             }
@@ -2899,6 +2995,7 @@ public static partial class Gen5SpirvTranslator
         private uint HeapRecordIndex(HeapRecordUse use, bool sampler = false)
         {
             var key = _indirectKeyScratch.TryGetValue(use.KeyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
+
             var offset = IAdd(key, UInt(use.Immediate));
             var viewDword = _request.Bindings.HeapViewsDword + (uint)use.View * HeapView.DwordCount;
             var word0 = LoadShaderDataDword(UInt(viewDword));

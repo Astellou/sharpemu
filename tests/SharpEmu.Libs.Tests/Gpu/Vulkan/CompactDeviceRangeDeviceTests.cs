@@ -143,4 +143,77 @@ public sealed class CompactDeviceRangeDeviceTests(HeadlessVulkanFixture fixture,
         Assert.Equal(secondPageMapped ? 0u : 1u << (int)(pageIndex % 32), faultWord & (1u << (int)(pageIndex % 32)));
         output.WriteLine($"Verified the page-end ranges (second page mapped: {secondPageMapped}) on {vulkan!.DeviceName}.");
     }
+
+    // A linked program that reads through the page table stores 2 to 4 dwords through a run-time V#: with the shared load
+    // function, the store goes through one shared function per dword count (SharedDeviceStores), whose parameters are every
+    // dword's allowed flag and then every value. Each dword lands with its own value, as the inline store does.
+    [Theory]
+    [InlineData("BufferStoreDwordx2", 2u, true)]
+    [InlineData("BufferStoreDwordx3", 3u, true)]
+    [InlineData("BufferStoreDwordx4", 4u, true)]
+    [InlineData("BufferStoreDwordx4", 4u, false)]
+    public void RangeStoresThroughARunTimeDescriptorWriteEachDword(string opcode, uint dwords, bool sharedLoads)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        const uint storeOffset = 64;
+        var program = Gen5ShaderCallLinker.Link(Program(
+                MoveScalar(0, 14, 0x2000), MoveScalar(4, 15, 0), MoveScalar(8, 24, 1),
+                Sop1(12, "SSwappcB64", 14, Gen5Operand.Scalar(14)),
+                Vop2(16, "VAddU32", 2, Operand((uint)GuestBase), Gen5Operand.Vector(0)),
+                ReadFirstLane(20, 12, 2),
+                MoveScalar(24, 13, (uint)(GuestBase >> 32)),
+                ScalarLoad(28, 12, 20, count: 4),
+                ScalarLoad(36, 12, 26, count: 2, immediateOffset: 16),
+                ScalarLoad(44, 26, 32, count: 4),
+                MoveVectorFromScalar(52, 8, 32), MoveVectorFromScalar(56, 9, 33),
+                MoveVectorFromScalar(60, 10, 34), MoveVectorFromScalar(64, 11, 35),
+                BufferAccess(68, opcode, 20, offset: (int)storeOffset, dwords: dwords, vectorData: 8),
+                EndProgram(76)),
+            [new(12, 14, 24, 14, 16, [new ShaderCallTarget(0x2000, 1, Program(Sop1(0, "SSetpcB64", 0, Gen5Operand.Scalar(14))))])]);
+        var (plan, resources, layout) = Prepare(program);
+        Assert.Contains(plan.Memory.Entries, access => access.Opcode == opcode && access.Access == MemoryAccess.Write);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = Lanes, ThreadCountX = Lanes, ScratchDwords = 32 };
+        var (previous, previousRanges) = (Gen5SpirvTranslator.SharedDeviceLoads, Gen5SpirvTranslator.SharedDeviceRanges);
+        Gen5SpirvShader shader;
+        string error;
+        try
+        {
+            Gen5SpirvTranslator.SharedDeviceLoads = sharedLoads;
+            Gen5SpirvTranslator.SharedDeviceRanges = sharedLoads;
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out shader, out error), error);
+        }
+        finally
+        {
+            (Gen5SpirvTranslator.SharedDeviceLoads, Gen5SpirvTranslator.SharedDeviceRanges) = (previous, previousRanges);
+        }
+
+        // The V# at the page start covers the whole page; the values come from the page's bytes 32-47.
+        var page = ImageTestHarness.Pattern((int)PageSize, 43);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(0), (uint)GuestBase);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(4), (uint)(GuestBase >> 32));
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(8), (uint)PageSize);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(12), 4 | (5 << 3) | (6 << 6) | (7 << 9) | (20u << 12));
+        BinaryPrimitives.WriteUInt64LittleEndian(page.AsSpan(16), GuestBase + 32);
+        var expected = Enumerable.Range(0, (int)dwords).Select(dword => BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(32 + dword * 4))).ToArray();
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var pageBuffer = runner.CreateBuffer(page, PageSize);
+        var fault = runner.CreateBuffer(TableEntries / 8 + 64);
+        var registers = new uint[256];
+        registers[0] = (uint)GuestBase;
+        registers[1] = (uint)(GuestBase >> 32);
+        harness.Run(() => runner.Dispatch(registers,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]>
+            {
+                [DescriptorBindingKind.Buffers] = [runner.CreateBuffer(64)],
+                [DescriptorBindingKind.DeviceAddressPageTable] = [runner.CreatePageTable(TableEntries, [(GuestBase, pageBuffer, 0)])],
+                [DescriptorBindingKind.FaultBuffer] = [fault],
+            }, 1, flattenedTable: new uint[Math.Max(plan.FlattenedTableReservedCount, 1)],
+            callArguments: Gen5ShaderCallLinker.CallEntryArguments(program), callTargets: Gen5ShaderCallLinker.CallTargets(program)));
+        var stored = runner.ReadBack(pageBuffer, storeOffset, dwords * 4);
+        harness.AssertNoValidationMessages();
+        Assert.Equal(expected, Enumerable.Range(0, (int)dwords).Select(dword => BinaryPrimitives.ReadUInt32LittleEndian(stored.AsSpan(dword * 4))).ToArray());
+        output.WriteLine($"Verified {opcode} through a run-time V# (shared loads: {sharedLoads}) on {vulkan!.DeviceName}.");
+    }
 }

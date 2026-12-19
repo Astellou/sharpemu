@@ -561,6 +561,9 @@ public static partial class Gen5SpirvTranslator
                 EmitCallRecordSearch();
                 EmitDeviceRangeFunctions();
                 EmitDeviceDwordFunction();
+                // Before the write mark: the store functions above mark the pages they store to.
+                EmitDeviceStoreRangeFunctions();
+                EmitDeviceStoreDwordFunction();
                 EmitRelativeRegisterReader(_readRelativeRegister, _vectorRegisterVariables);
                 EmitRelativeRegisterReader(_readUpperRelativeRegister, _upperVectorRegisterVariables);
                 EmitBoundFormatStoreFunctions();
@@ -5028,17 +5031,13 @@ public static partial class Gen5SpirvTranslator
             {
                 EmitExecConditional(() =>
                 {
+                    var values = new uint[control.DwordCount];
                     for (uint index = 0; index < control.DwordCount; index++)
                     {
-                        var componentAddress = index == 0
-                            ? byteAddress
-                            : IAdd(byteAddress, UInt(index * sizeof(uint)));
-                        StoreDeviceBufferWord(
-                            baseAddress,
-                            size,
-                            componentAddress,
-                            LoadV(control.VectorData + index));
+                        values[index] = LoadV(control.VectorData + index);
                     }
+
+                    StoreDeviceBufferWords(baseAddress, size, byteAddress, (int)control.DwordCount, values);
                 });
                 return true;
             }

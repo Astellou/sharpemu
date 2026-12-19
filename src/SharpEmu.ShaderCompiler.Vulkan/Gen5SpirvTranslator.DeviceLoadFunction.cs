@@ -20,9 +20,16 @@ public static partial class Gen5SpirvTranslator
     public static bool SharedDeviceRanges { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_SHARED_DEVICE_RANGES"), "0", StringComparison.Ordinal);
 
+    // SHARPEMU_SHARED_DEVICE_STORES (on by default; =0 turns it off): with the shared function, a compact program's
+    // device stores go through one DontInline function per dword count (a single dword, or a range of 2 to 16) instead
+    // of the page lookups, per-dword stores and write marks inline at every store. Tests may set it.
+    public static bool SharedDeviceStores { get; set; } =
+        !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_SHARED_DEVICE_STORES"), "0", StringComparison.Ordinal);
+
     private sealed partial class CompilationContext
     {
         private uint _deviceDwordFunction;
+        private bool _emittingDeviceStore;
 
         // Whether this program's compact device dword loads go through the shared function.
         private bool UsesSharedDeviceLoads =>
@@ -65,6 +72,110 @@ public static partial class Gen5SpirvTranslator
             }
 
             return values;
+        }
+
+        // Whether this program's compact device dword stores go through the shared function.
+        private bool UsesSharedDeviceStores =>
+            SharedDeviceStores && UsesSharedDeviceLoads && !_emittingDeviceStore;
+
+        private uint _deviceStoreDwordFunction;
+
+        private void CallDeviceStoreDword(uint address64, uint allowed, uint value)
+        {
+            if (_deviceStoreDwordFunction == 0)
+            {
+                _deviceStoreDwordFunction = _module.AllocateId();
+            }
+
+            _module.AddInstruction(SpirvOp.FunctionCall, _voidType, _deviceStoreDwordFunction, address64, allowed, value);
+        }
+
+        // After every function that may call it: one dword's store through the page table, as loadDeviceDword's read does.
+        private void EmitDeviceStoreDwordFunction()
+        {
+            if (_deviceStoreDwordFunction == 0)
+            {
+                return;
+            }
+
+            const uint dontInline = 2;
+            var functionType = _module.TypeFunction(_voidType, _ulongType, _boolType, _uintType);
+            _module.BeginFunction(_voidType, functionType, dontInline, _deviceStoreDwordFunction);
+            _module.AddName(_deviceStoreDwordFunction, "storeDeviceDword");
+            var address = _module.AddFunctionParameter(_ulongType);
+            var allowed = _module.AddFunctionParameter(_boolType);
+            var value = _module.AddFunctionParameter(_uintType);
+            _module.AddLabel();
+            InitializeDeviceAddressFallback();
+            _emittingDeviceStore = true;
+            try
+            {
+                StoreDeviceDword(address, value, allowed);
+            }
+            finally
+            {
+                _emittingDeviceStore = false;
+            }
+
+            _module.AddStatement(SpirvOp.Return);
+            _module.EndFunction();
+        }
+
+        private readonly Dictionary<int, uint> _deviceStoreRangeFunctions = [];
+
+        private void CallDeviceStoreDwordRange(uint address64, IReadOnlyList<uint> allowed, IReadOnlyList<uint> values)
+        {
+            var count = allowed.Count;
+            if (!_deviceStoreRangeFunctions.TryGetValue(count, out var function))
+            {
+                function = _module.AllocateId();
+                _deviceStoreRangeFunctions[count] = function;
+            }
+
+            _module.AddInstruction(SpirvOp.FunctionCall, _voidType, [function, address64, .. allowed, .. values]);
+        }
+
+        // After every function that may call them: each range length's function holds the range's inline form
+        // (StoreDeviceDwordRange: the first and last dwords' page lookups, each dword's store, the pages' write marks),
+        // which stores and marks as the calls per dword do.
+        private void EmitDeviceStoreRangeFunctions()
+        {
+            const uint dontInline = 2;
+            foreach (var (count, function) in _deviceStoreRangeFunctions.OrderBy(entry => entry.Key))
+            {
+                var functionType = _module.TypeFunction(_voidType,
+                    [_ulongType, .. Enumerable.Repeat(_boolType, count), .. Enumerable.Repeat(_uintType, count)]);
+                _module.BeginFunction(_voidType, functionType, dontInline, function);
+                _module.AddName(function, $"storeDeviceDwords{count}");
+                var address = _module.AddFunctionParameter(_ulongType);
+                // In the order of the function type and of CallDeviceStoreDwordRange: every dword's allowed flag, then every value.
+                var allowed = new uint[count];
+                var values = new uint[count];
+                for (var dword = 0; dword < count; dword++)
+                {
+                    allowed[dword] = _module.AddFunctionParameter(_boolType);
+                }
+
+                for (var dword = 0; dword < count; dword++)
+                {
+                    values[dword] = _module.AddFunctionParameter(_uintType);
+                }
+
+                _module.AddLabel();
+                InitializeDeviceAddressFallback();
+                _emittingDeviceStore = true;
+                try
+                {
+                    StoreDeviceDwordRange(address, allowed, values);
+                }
+                finally
+                {
+                    _emittingDeviceStore = false;
+                }
+
+                _module.AddStatement(SpirvOp.Return);
+                _module.EndFunction();
+            }
         }
 
         // After every function that may call them.
