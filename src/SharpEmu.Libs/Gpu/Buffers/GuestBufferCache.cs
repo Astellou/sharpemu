@@ -1692,7 +1692,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         _handleWindows.Clear();
-        if (traceAddress != 0)
+        // The per-preparation line prints once per program per frame and dominates the trace volume
+        // together with the range lines; a slow guest hides timing-sensitive failures.
+        if (traceAddress != 0 && GuestGpuMemoryHook.RangeTracesEnabled)
             GuestGpuMemoryHook.Trace(traceAddress, 1,
                 $"device-address-preparation covered={traceCovered} registered={IsRegionRegistered(traceAddress, 1)} submission_tick={_scheduler.CurrentTick} collection_tick={_retirementPolicy.CurrentTick}");
         _faultProcessPending = true;
@@ -2115,7 +2117,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var finish = Math.Min(buffer.RangeEnd, end);
             if (start < finish)
             {
-                if (GuestGpuMemoryHook.Traces(start, finish - start))
+                if (GuestGpuMemoryHook.RangeTracesEnabled && GuestGpuMemoryHook.Traces(start, finish - start))
                     GuestGpuMemoryHook.Trace(start, finish - start,
                         $"device-address-touch buffer={identifier} submission_tick={_scheduler.CurrentTick} collection_tick={_retirementPolicy.CurrentTick}");
                 // Clean buffers remain in use through their device addresses.

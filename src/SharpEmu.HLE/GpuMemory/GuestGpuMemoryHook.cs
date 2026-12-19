@@ -8,6 +8,10 @@ public static class GuestGpuMemoryHook
     private static readonly ulong _tracePage = ParseTracePage();
     private static readonly bool _traceFirstDeviceFault = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_TRACE_GPU_MEMORY_ADDRESS"), "auto", StringComparison.OrdinalIgnoreCase);
+    // The per-range trace lines dominate the volume (millions over a heap-page trace); SHARPEMU_TRACE_GPU_MEMORY_RANGES=0
+    // keeps the program, preparation, protection and write events while the guest stays fast enough to fail.
+    public static readonly bool RangeTracesEnabled =
+        !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_TRACE_GPU_MEMORY_RANGES"), "0", StringComparison.Ordinal);
     private static long _selectedTracePage;
 
     public static void SelectDeviceFaultTracePage(ulong address)

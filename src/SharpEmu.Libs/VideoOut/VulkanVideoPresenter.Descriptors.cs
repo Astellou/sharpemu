@@ -1674,13 +1674,16 @@ internal static unsafe partial class VulkanVideoPresenter
             var memory = GuestGpuMemoryHook.Current ?? throw SubmissionScheduler.Fatal("A device-address program needs the guest GPU memory registry.");
             var spans = DeviceAddressSpans(memory);
             var traceAddress = GuestGpuMemoryHook.TraceAddress;
-            if (traceAddress != 0)
+            if (traceAddress != 0 && GuestGpuMemoryHook.RangeTracesEnabled)
             {
                 foreach (var stage in preparation.Stages)
                 {
                     if (!stage.Program.UsesDeviceAddresses) continue;
                     GuestGpuMemoryHook.Trace(traceAddress, 1,
                         $"device-address-program submission_tick={_scheduler.CurrentTick} stage={stage.Program.Stage} hash=0x{stage.Program.Hash:X16} shader=0x{stage.Stage.ShaderBase:X16} ranges={stage.Stage.Resources.DeviceAddressRanges.Length}");
+                    // The per-range lines dominate the trace volume; a heap-page trace prints millions of
+                    // them and slows the guest enough to hide timing-sensitive failures.
+                    if (!GuestGpuMemoryHook.RangeTracesEnabled) continue;
                     foreach (var range in stage.Stage.Resources.DeviceAddressRanges)
                         GuestGpuMemoryHook.Trace(traceAddress, 1,
                             $"device-address-range submission_tick={_scheduler.CurrentTick} hash=0x{stage.Program.Hash:X16} handle={range.Handle} base=0x{range.Base:X16} size=0x{range.Size:X} planned={range.Planned} written={range.Written}");
