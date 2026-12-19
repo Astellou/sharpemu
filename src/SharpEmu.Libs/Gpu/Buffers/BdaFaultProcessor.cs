@@ -329,6 +329,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         {
             _scheduler.Wait(waitTick);
             _scheduler.RunCompletedOperations();
+            HarvestCompletedScans();
             if (_faultAreas[_currentArea] != 0)
             {
                 _retryFaultScan = true;
@@ -462,12 +463,13 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 destinationAfter: AccessFlags.HostReadBit);
             _faultBuffer.Fill(TraceOffset, TraceRecordBytes, 0);
         }
+        var harvest = new ScanHarvest(area, scanTick, scanWrites, deviceWrites, scanMarks);
+        _unharvested.Enqueue(harvest);
         _scheduler.QueueCompletionAction(() =>
         {
-            if (_traceDownloadBuffer is not null)
+            Harvest(harvest);
+            if (harvest.Trace is { } record)
             {
-                _traceDownloadBuffer.Invalidate(area * 256UL, TraceRecordBytes);
-                var record = MemoryMarshal.Cast<byte, uint>(_traceDownloadBuffer.Mapped.Slice((int)area * 256, (int)TraceRecordBytes));
                 if (record[24] == 2)
                 {
                     var message = $"The shader called an unlinked function: hash=0x{((ulong)record[26] << 32 | record[25]):X16} pc=0x{record[27]:X} target=0x{((ulong)record[29] << 32 | record[28]):X16}.";
@@ -481,40 +483,20 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (record[16] != 0)
                     Console.Error.WriteLine($"[GPU][DEVICE_ADDRESS_FAULT] scan_tick={scanTick} hash=0x{((ulong)record[18] << 32 | record[17]):X16} pc=0x{record[19]:X} address=0x{((ulong)record[21] << 32 | record[20]):X16} stage={record[22]}");
             }
-            if (scanWrites)
+            if (harvest.Marks is { } marks)
             {
-                _writeDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
-                var pages = MemoryMarshal.Cast<byte, ulong>(_writeDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
-                _writeListOverflowed = pages[0] >= MaxPageWrites;
-                if (_writeListOverflowed) _writeScanRequested = true;
-                var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
-                _writeRanges.Clear();
-                for (var index = 1; index <= written; index++)
-                    _writeRanges.Add(pages[index], _pageSize);
-                Interlocked.Add(ref DeviceAddressWritePages, written);
-                _writeRanges.ForEach((start, size) => _cache.NoteDeviceAddressWrites(start, size));
-                _writeRanges.Clear();
-                LastProcessedScanTick = Math.Max(LastProcessedScanTick, scanTick);
-                if (deviceWrites) _writeScansInFlight--;
-            }
-            if (scanMarks)
-            {
-                _markDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
-                var pages = MemoryMarshal.Cast<byte, ulong>(_markDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
-                _markListOverflowed = pages[0] >= MaxPageWrites;
-                var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
-                for (var index = 1; index <= written; index++)
-                    _cache.ConfirmProvisionalWrites(pages[index], _pageSize);
-                Interlocked.Add(ref BufferWritePages, written);
+                _markListOverflowed = harvest.MarkListOverflowed;
+                foreach (var page in marks)
+                    _cache.ConfirmProvisionalWrites(page, _pageSize);
+                Interlocked.Add(ref BufferWritePages, marks.Length);
                 // Pages a full list left in a bitmap are listed by a later scan, which refines instead.
                 if (_writeListOverflowed || _markListOverflowed || _cache.RefineProvisionalWrites(scanTick))
                     _refinementScanRequested = true;
             }
-            _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
             _faultRanges.Clear();
             _faultWindows.Clear();
-            var faults = MemoryMarshal.Cast<byte, ulong>(_downloadBuffer.Mapped.Slice((int)offset, (int)PageFaultAreaSize));
-            var count = Math.Min((uint)faults[0], MaxPageFaults - 1);
+            var faults = harvest.Faults;
+            var count = (uint)(faults.Length - 1);
             for (var index = 1; index <= count; index++)
             {
                 var range = _cache.DeviceAddressFaultRange(faults[index], _pageSize);
@@ -523,7 +505,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 GuestGpuMemoryHook.SelectDeviceFaultTracePage(faults[index]);
                 if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Traces(faults[index], _pageSize))
                     SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Trace(faults[index], _pageSize,
-                        $"device-address-fault scan_tick={scanTick} callback_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(faults[index], _pageSize)} reported_count={(uint)faults[0]} retained_count={count}");
+                        $"device-address-fault scan_tick={scanTick} callback_tick={_scheduler.CurrentTick} registered={(new GuestSpan(faults[index], _pageSize).IsValid && _cache.IsRegionRegistered(faults[index], _pageSize) ? 1 : 0)} reported_count={(uint)faults[0]} retained_count={count}");
                 var reported = Interlocked.Increment(ref _reportedFaults);
                 // Whether the faulted page is guest memory at all: a page that is mapped lost its reads and stores until
                 // now; one that is not is an address no mapping backs.
@@ -571,13 +553,125 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
 
                 if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Traces(start, size))
                     SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Trace(start, size,
-                        $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(start, size)}");
+                        $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={(new GuestSpan(start, size).IsValid && _cache.IsRegionRegistered(start, size) ? 1 : 0)}");
             });
-            _faultAreas[area] = 0;
         });
 
         _faultAreas[_currentArea++] = _scheduler.CurrentTick;
         _currentArea %= MaxPendingFaults;
+    }
+
+    // A scan's lists, taken from its area once the GPU completed it. The completion action that handles faults and
+    // buffer marks waits behind unjoined slices (SubmissionScheduler.BeginSliceCut), which are recorded ahead of the
+    // stream: their writers come after the scan, so the scan's write list is complete for every read made before
+    // they join. Harvesting publishes the write list and copies the other lists as soon as the tick completes, which
+    // frees the area for the next scan; the completion action then handles the copies in its own order.
+    private sealed class ScanHarvest(uint area, ulong tick, bool scanWrites, bool deviceWrites, bool scanMarks)
+    {
+        public uint Area { get; } = area;
+        public ulong Tick { get; } = tick;
+        public bool ScanWrites { get; } = scanWrites;
+        public bool DeviceWrites { get; } = deviceWrites;
+        public bool ScanMarks { get; } = scanMarks;
+        public bool Done { get; set; }
+        public uint[]? Trace { get; set; }
+        public ulong[]? Marks { get; set; }
+        public bool MarkListOverflowed { get; set; }
+        // The fault list as the scan wrote it: the reported count, then the retained pages.
+        public ulong[] Faults { get; set; } = [];
+    }
+
+    private readonly Queue<ScanHarvest> _unharvested = new();
+
+    // Harvests, in recording order, every scan whose tick completed. Queue owner only, outside completion callbacks
+    // or from the scan's own completion action.
+    internal void HarvestCompletedScans()
+    {
+        while (_unharvested.Count != 0)
+        {
+            var next = _unharvested.Peek();
+            if (next.Done)
+            {
+                _unharvested.Dequeue();
+                continue;
+            }
+
+            if (!_scheduler.IsTickComplete(next.Tick))
+            {
+                return;
+            }
+
+            Harvest(next);
+        }
+    }
+
+    private void Harvest(ScanHarvest harvest)
+    {
+        if (harvest.Done)
+        {
+            return;
+        }
+
+        // Earlier scans publish first: a later write list must not be overtaken by an older one.
+        while (_unharvested.Count != 0 && !ReferenceEquals(_unharvested.Peek(), harvest))
+        {
+            var earlier = _unharvested.Peek();
+            if (!earlier.Done)
+            {
+                Harvest(earlier);
+            }
+            else
+            {
+                _unharvested.Dequeue();
+            }
+        }
+
+        if (_unharvested.Count != 0)
+        {
+            _unharvested.Dequeue();
+        }
+
+        harvest.Done = true;
+        var area = harvest.Area;
+        if (_traceDownloadBuffer is not null)
+        {
+            _traceDownloadBuffer.Invalidate(area * 256UL, TraceRecordBytes);
+            harvest.Trace = MemoryMarshal.Cast<byte, uint>(_traceDownloadBuffer.Mapped.Slice((int)area * 256, (int)TraceRecordBytes)).ToArray();
+        }
+
+        var writeOffset = area * PageWriteAreaSize;
+        if (harvest.ScanWrites)
+        {
+            _writeDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
+            var pages = MemoryMarshal.Cast<byte, ulong>(_writeDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
+            _writeListOverflowed = pages[0] >= MaxPageWrites;
+            if (_writeListOverflowed) _writeScanRequested = true;
+            var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
+            _writeRanges.Clear();
+            for (var index = 1; index <= written; index++)
+                _writeRanges.Add(pages[index], _pageSize);
+            Interlocked.Add(ref DeviceAddressWritePages, written);
+            _writeRanges.ForEach((start, size) => _cache.NoteDeviceAddressWrites(start, size));
+            _writeRanges.Clear();
+            LastProcessedScanTick = Math.Max(LastProcessedScanTick, harvest.Tick);
+            if (harvest.DeviceWrites) _writeScansInFlight--;
+        }
+
+        if (harvest.ScanMarks)
+        {
+            _markDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
+            var pages = MemoryMarshal.Cast<byte, ulong>(_markDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
+            harvest.MarkListOverflowed = pages[0] >= MaxPageWrites;
+            var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
+            harvest.Marks = pages.Slice(1, (int)written).ToArray();
+        }
+
+        var offset = area * PageFaultAreaSize;
+        _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
+        var faults = MemoryMarshal.Cast<byte, ulong>(_downloadBuffer.Mapped.Slice((int)offset, (int)PageFaultAreaSize));
+        var count = Math.Min((uint)faults[0], MaxPageFaults - 1);
+        harvest.Faults = faults.Slice(0, (int)count + 1).ToArray();
+        _faultAreas[area] = 0;
     }
 
     public void Dispose()
