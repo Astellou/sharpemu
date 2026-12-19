@@ -63,13 +63,24 @@ public static partial class Gen5SpirvTranslator
                 // The host interpolant represents the completed P1/P2 pair. An independently
                 // observed P1 still needs the first two vertices and the guest barycentric.
                 var custom = interpolation.Attribute < 32 && (_request.PixelCustomInterpolationMask & (1u << (int)interpolation.Attribute)) != 0;
-                var liveFirst = instruction.Opcode == "VInterpP1F32" && (custom || !IsFlatPixelInput(interpolation.Attribute)) &&
+                var flat = IsFlatPixelInput(interpolation.Attribute);
+                var packed = IsPackedPixelAttribute(interpolation.Attribute);
+                // With last-vertex flat shading the guest's P10 holds the flat value.
+                // A native Flat input reads it directly without reconstructing a vertex delta.
+                if (_request.PixelProvokingVertexLast && flat && !custom && !packed &&
+                    instruction.Opcode == "VInterpMovF32" && (instruction.Words[0] & 0xFFu) == 0)
+                    continue;
+
+                var liveFirst = instruction.Opcode == "VInterpP1F32" && (custom || !flat) &&
                     FirstPhaseNeedsVertices(index, interpolation);
                 if (liveFirst && !_request.SupportsPerVertexPixelInputs)
                     throw new NotSupportedException($"A live interpolation first phase requires per-vertex inputs for attribute {interpolation.Attribute}.");
-                if (instruction.Opcode == "VInterpMovF32" || liveFirst || IsPackedPixelAttribute(interpolation.Attribute) ||
+                if (instruction.Opcode == "VInterpMovF32" || liveFirst || packed ||
                     (half && _request.SupportsPerVertexPixelInputs))
                 {
+                    if (_request.PixelProvokingVertexLast && flat)
+                        throw new NotSupportedException($"{instruction.Opcode} requires unsupported explicit per-vertex reads of flat attribute {interpolation.Attribute} in last provoking vertex mode.");
+
                     _perVertexAttributes.Add(interpolation.Attribute);
                 }
             }
@@ -136,7 +147,11 @@ public static partial class Gen5SpirvTranslator
                 _barycentricInputs.Add(bit, variable);
             }
 
-            if ((enabledInputs & 0x11u) != 0)
+            // Reading SampleId makes the draw shade per sample, which hangs the device when the color attachments hold fewer
+            // samples than the draw rasterizes; such a draw shades once per pixel and never reads it. The sample-rate inputs then
+            // read at sample 0's programmed location when the guest declares more coverage samples than the host rasterizes
+            // (PixelSampleZero), else at the pixel center.
+            if ((enabledInputs & 0x11u) != 0 && !_pixelPerPixelSampleInputs && !PixelSampleZero.InterpolatesBarycentrics(_pixelSampleZero))
             {
                 _module.AddCapability(SpirvCapability.SampleRateShading);
                 _interpolationSampleId = _module.AddGlobalVariable(
@@ -308,9 +323,41 @@ public static partial class Gen5SpirvTranslator
             StoreV(destination, Bitcast(_uintType, value));
         }
 
+        // The offset of sample 0 from the pixel center, in pixels, at the 2x2 quad position of the fragment: the four programmed
+        // locations are constants of the program (PixelSampleZero) and the fragment's window coordinates pick one. Whole window
+        // coordinates start at the target's origin, which is the guest's too when its window offset is even.
+        private uint EmitSampleZeroOffset(uint fragCoord)
+        {
+            uint Parity(uint component) => BitwiseAnd(
+                _module.AddInstruction(SpirvOp.ConvertFToU, _uintType,
+                    _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, fragCoord, component)),
+                UInt(1));
+            var quad = IAdd(Parity(0), _module.AddInstruction(SpirvOp.IMul, _uintType, Parity(1), UInt(2)));
+            uint Pick(bool vertical)
+            {
+                var (x, y) = PixelSampleZero.Offset(_pixelSampleZero, 0, 0);
+                var value = Float(vertical ? y : x);
+                for (var candidate = 1; candidate < 4; candidate++)
+                {
+                    (x, y) = PixelSampleZero.Offset(_pixelSampleZero, candidate & 1, candidate >> 1);
+                    value = _module.AddInstruction(SpirvOp.Select, _floatType,
+                        _module.AddInstruction(SpirvOp.IEqual, _boolType, quad, UInt((uint)candidate)),
+                        Float(vertical ? y : x), value);
+                }
+
+                return value;
+            }
+
+            return _module.AddInstruction(SpirvOp.CompositeConstruct, _vec2Type, Pick(false), Pick(true));
+        }
+
         private uint LoadBarycentricCoordinates(int bit, uint variable) => bit switch
         {
-            0 or 4 => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtSample,
+            0 or 4 when PixelSampleZero.InterpolatesBarycentrics(_pixelSampleZero) => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl,
+                InterpolateAtOffset, variable, EmitSampleZeroOffset(Load(_vec4Type, _fragCoordInput))),
+            0 or 4 when _pixelPerPixelSampleInputs => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtOffset,
+                variable, _module.ConstantNull(_vec2Type)),
+            0 or 4 =>_module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtSample,
                 variable, Load(_intType, _interpolationSampleId)),
             2 or 6 => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtCentroid, variable),
             _ => _module.AddInstruction(SpirvOp.ExtInst, _vec3Type, _glsl, InterpolateAtOffset,

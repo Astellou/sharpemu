@@ -860,7 +860,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             page = address & ~(CleanReadPageBytes - 1);
             slot = (int)((page / CleanReadPageBytes) & (CleanReadPageSlots - 1));
-            return size != 0 && address + size > address && ((address + size - 1) & ~(CleanReadPageBytes - 1)) == page;
+            // Clean reads are kept per tracked page: memory outside the tracked GPU space has no page to keep.
+            return size != 0 && address + size > address && ((address + size - 1) & ~(CleanReadPageBytes - 1)) == page &&
+                new SharpEmu.HLE.GpuMemory.GuestSpan(page, CleanReadPageBytes).IsValid;
         }
 
         private bool IsCleanReadPage(ulong address, ulong size)
@@ -1387,6 +1389,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The draw binds more color attachments than the device supports: count={description.Rendering.ColorCount} max={_maxColorAttachments}.");
             }
 
+            if (description.StaticParameters.ProvokingVertexLast)
+            {
+                ValidateLastProvokingVertex(description);
+            }
+
             // With libraries every pixel module reads its bindings from set 2 (CreateShaderModule), so every pipeline is laid
             // out for them, a tessellated one too (LinkOrBuildGraphicsPipeline).
             if (_graphicsPipelineLibraries)
@@ -1419,6 +1426,33 @@ internal static unsafe partial class VulkanVideoPresenter
                 ProfileVertexHash = description.VertexStage.Hash,
                 ProfilePixelHash = description.PixelStage?.Hash ?? 0,
             };
+        }
+
+        private void ValidateLastProvokingVertex(GraphicsPipelineDescription description)
+        {
+            if (!_supportsLastProvokingVertex)
+                throw SubmissionScheduler.Fatal("The last provoking vertex requires VK_EXT_provoking_vertex with provokingVertexLast and provokingVertexModePerPipeline.");
+
+            var topology = description.StaticParameters.Topology;
+            if (topology == PrimitiveTopology.PatchList)
+                throw SubmissionScheduler.Fatal("The last provoking vertex is unsupported with guest rectangle or tessellation patches.");
+
+            if (description.PixelInfo is not { } pixel)
+                return;
+
+            if (!_supportsPerVertexPixelInputs && pixel.CustomInterpolationMask != 0)
+                throw SubmissionScheduler.Fatal("The last provoking vertex with custom pixel interpolation requires per-vertex fragment inputs.");
+
+            // Vulkan can reorder raw inputs for strips and fans in last-vertex mode. For PS5 pixel programs
+            // compiled for this mode the translator has already checked explicit flat reads.
+            if (_rectangleStageCode.TryGetValue(description.PixelProgram.Module, out var code) &&
+                RequiresCapability(code, SpirvCapability.FragmentBarycentricKhr) &&
+                (topology is PrimitiveTopology.TriangleStrip or PrimitiveTopology.TriangleFan ||
+                 description.VertexStage.Stage == ShaderStageKind.Mesh ||
+                 (description.PixelStage?.PixelProvokingVertexLast != true && pixel.InterpolatorSettings.Any(value => (value & 0x400u) != 0))))
+            {
+                throw SubmissionScheduler.Fatal($"The last provoking vertex with explicit per-vertex pixel interpolation is unsupported for this draw: topology={topology}, shader=0x{description.PixelStage?.Hash ?? 0:X16}.");
+            }
         }
 
         // One graphics pipeline whose vkCreateGraphicsPipelines call runs on a worker thread. The command stream prepares
@@ -1895,15 +1929,22 @@ internal static unsafe partial class VulkanVideoPresenter
                         ViewportCount = 1,
                         ScissorCount = 1,
                     };
+                    var provokingVertex = new PipelineRasterizationProvokingVertexStateCreateInfoEXT
+                    {
+                        SType = StructureType.PipelineRasterizationProvokingVertexStateCreateInfoExt,
+                        ProvokingVertexMode = ProvokingVertexModeEXT.LastVertexExt,
+                    };
                     var depthClip = new PipelineRasterizationDepthClipStateCreateInfoEXT
                     {
                         SType = StructureType.PipelineRasterizationDepthClipStateCreateInfoExt,
+                        PNext = parameters.ProvokingVertexLast ? &provokingVertex : null,
                         DepthClipEnable = parameters.DepthClipEnable,
                     };
                     var rasterization = new PipelineRasterizationStateCreateInfo
                     {
                         SType = StructureType.PipelineRasterizationStateCreateInfo,
-                        PNext = _supportsDepthClipEnable ? &depthClip : null,
+                        PNext = _supportsDepthClipEnable ? &depthClip : depthClip.PNext,
+                        DepthClampEnable = _supportsGuestDepthClamp,
                         PolygonMode = polygonMode,
                         CullMode = cullMode,
                         FrontFace = parameters.FrontFaceClockwise ? FrontFace.Clockwise : FrontFace.CounterClockwise,
@@ -1964,6 +2005,32 @@ internal static unsafe partial class VulkanVideoPresenter
                         DepthAttachmentFormat = rendering.DepthFormat,
                         StencilAttachmentFormat = rendering.StencilFormat,
                     };
+                    // Color attachments with fewer samples than the depth attachment (mixed samples extensions);
+                    // the library parts take the chain with renderingInfo, so the info follows it.
+                    var colorSamples = stackalloc SampleCountFlags[Math.Max(colorCount, 1)];
+                    var mixedSamples = parameters.ColorSamples != 0 && colorCount != 0;
+                    var sampleCountInfo = default(AttachmentSampleCountInfoAMD);
+                    if (mixedSamples)
+                    {
+                        for (var index = 0; index < colorCount; index++)
+                        {
+                            colorSamples[index] = ImageDescription.VulkanSampleCount(parameters.ColorSamples);
+                        }
+
+                        sampleCountInfo = new AttachmentSampleCountInfoAMD
+                        {
+                            SType = StructureType.AttachmentSampleCountInfoAmd,
+                            ColorAttachmentCount = (uint)colorCount,
+                            PColorAttachmentSamples = colorSamples,
+                            // The depth attachment is bound even when this draw does not test depth.
+                            DepthStencilAttachmentSamples =
+                                rendering.DepthFormat != Format.Undefined || rendering.StencilFormat != Format.Undefined
+                                    ? ImageDescription.VulkanSampleCount(parameters.Samples)
+                                    : 0,
+                        };
+                        renderingInfo.PNext = &sampleCountInfo;
+                    }
+
                     var pipelineInfo = new GraphicsPipelineCreateInfo
                     {
                         SType = StructureType.GraphicsPipelineCreateInfo,

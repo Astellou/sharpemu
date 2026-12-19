@@ -21,6 +21,7 @@ public static partial class AgcExports
         public readonly DeferredDispatchInputs Inputs = new();
         public ulong SubmitId;
         public long Sequence;
+        public long GuestSyncs;
         public int Index;
         public int TableMark;
         public int Depth;
@@ -162,6 +163,7 @@ public static partial class AgcExports
             var record = executor.ResolveDeferredDispatch(deferred.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                 program, serialOnly: true) ?? throw _host.Fatal("The serial resolve of a deferred dispatch produced no record.");
             record.Sequence = deferred.Sequence;
+            record.GuestSyncs = deferred.GuestSyncs;
             return record;
         }
 
@@ -236,13 +238,16 @@ public static partial class AgcExports
 
             public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
             {
+                var tally = VideoOut.RenderPhaseProfile.Enabled;
                 if (Volatile.Read(ref _poison) != int.MaxValue)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Rewind);
                     return DeferredIssue.Rewind;
                 }
 
                 if (_suppressed)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Suppressed);
                     return DeferredIssue.NotEligible;
                 }
 
@@ -251,6 +256,7 @@ public static partial class AgcExports
                 if (compute.Address == 0 || RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ))
                 {
                     BreakChain();
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Empty);
                     return DeferredIssue.NotEligible;
                 }
 
@@ -258,6 +264,7 @@ public static partial class AgcExports
                 if (kept is null)
                 {
                     BreakChain();
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(_owner._pipelines.DeferralBlocker(compute, initiator));
                     return DeferredIssue.NotEligible;
                 }
 
@@ -269,16 +276,19 @@ public static partial class AgcExports
                     _sameCount = 1;
                     if (!joins)
                     {
+                        if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Chain);
                         return DeferredIssue.NotEligible;
                     }
                 }
                 else if (++_sameCount < 3 && !joins)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Chain);
                     return DeferredIssue.NotEligible;
                 }
 
                 if (_issued == Capacity || _tableCount >= TableCapacity - 1)
                 {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Capacity);
                     return DeferredIssue.NotEligible;
                 }
 
@@ -287,14 +297,18 @@ public static partial class AgcExports
                 {
                     item.Reset();
                     _spare.Enqueue(item);
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Claim);
                     return DeferredIssue.NotEligible;
                 }
+
+                if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Issued);
 
                 var index = _issued;
                 item.ArgumentWindow = _owner._executor!.IndirectArguments;
                 item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
                 item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
                 item.SubmitId = site.SubmitId;
+                item.GuestSyncs = _owner._executor!.GuestSyncs;
                 item.Index = index;
                 item.TableMark = _tableCount;
                 item.Depth = site.Depth;
@@ -506,6 +520,7 @@ public static partial class AgcExports
                     }
 
                     record.Sequence = item.Sequence;
+                    record.GuestSyncs = item.GuestSyncs;
                     executor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
                     foreach (var read in item.ArgumentReads)

@@ -45,9 +45,21 @@ public sealed partial class RenderExecutor
     // GS_W32_EN (bit 22) and VS_W32_EN (bit 23) only select the wave size;
     // graphics stages always compile as wave32, so they do not change the path.
     private const uint VgtShaderStagesWaveSizeBits = (1u << 22) | (1u << 23);
+    private const uint VgtShaderStagesMaxPrimitiveGroupsInWaveMask = 0xFu << 15;
+    private const uint VgtShaderStagesExportStageReal = 2u << 3;
+    private const uint VgtShaderStagesPrimitiveGeneration = 1u << 13;
+    private const uint VgtShaderStagesNggPassthrough = (1u << 25) | VgtShaderStagesPrimitiveGeneration;
 
-    private static bool IsPrimitiveShaderStageMask(uint stages) =>
-        (stages & ~VgtShaderStagesWaveSizeBits) is 0x02002000 or 0x00002000 or 0x00002030;
+    private static bool IsPrimitiveShaderStageMask(uint stages)
+    {
+        var mode = stages & ~VgtShaderStagesWaveSizeBits;
+        // Passthrough assembles the draw's primitives after running its vertex program as the ES.
+        // MAX_PRIMGRP_IN_WAVE controls hardware grouping without changing the shader stages.
+        var passthroughMode = mode & ~VgtShaderStagesMaxPrimitiveGroupsInWaveMask;
+        return mode is 0x00002000 or 0x00002030 ||
+            passthroughMode == VgtShaderStagesNggPassthrough ||
+            passthroughMode == (VgtShaderStagesNggPassthrough | VgtShaderStagesExportStageReal);
+    }
     private const uint MaxOutputPerSubgroupLimit = 0x40;
     private static int _geometryWarningShown;
     private static int _tessellationWarningShown;
@@ -258,6 +270,7 @@ public sealed partial class RenderExecutor
 
         if (ConsumesColorMetadataOperation(banks.Context) || TryResolveDepthStencilCopy(banks.Context, record))
         {
+            ResolveColorFastClearElimination(banks, record);
             TraceDisposition("metadata-operation");
             record.ResetBindings = true;
             Record(record);
@@ -593,6 +606,7 @@ public sealed partial class RenderExecutor
 
         if (ConsumesColorMetadataOperation(banks.Context) || TryResolveDepthStencilCopy(banks.Context, record))
         {
+            ResolveColorFastClearElimination(banks, record);
             TraceDrawTargets(banks, "metadata-operation");
             record.ResetBindings = true;
             Record(record);
@@ -754,6 +768,8 @@ public sealed partial class RenderExecutor
         // The buffer descriptors of both active stages were validated above for WriteStages.
         record.WritesMemory = writeStages != PipelineStageFlags.None ||
             UsesNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && UsesNonBufferMemory(pixelProgram));
+        record.WritesGuestMemory = writeStages != PipelineStageFlags.None ||
+            StoresToNonBufferMemory(vertexInput.Stage.Program!) || (pixelProgram is not null && StoresToNonBufferMemory(pixelProgram));
         record.WriteStages = writeStages;
         record.SetBindDebug = setBindDebug;
         record.SetAutoDebug = setAutoDebug;
@@ -1086,7 +1102,11 @@ public sealed partial class RenderExecutor
     }
 
     private static bool RequiresMeshExecution(uint stages) =>
-        (stages & 0x20u) != 0 || (stages & 0x0200203Fu) == 0x2000u;
+        (stages & 0x20u) != 0 || (stages & 0x0200203Fu) == 0x2000u || IsNggExportPrimitiveShader(stages);
+
+    internal static bool IsNggExportPrimitiveShader(uint stages) =>
+        (stages & ~(VgtShaderStagesWaveSizeBits | VgtShaderStagesMaxPrimitiveGroupsInWaveMask)) ==
+        (VgtShaderStagesPrimitiveGeneration | VgtShaderStagesExportStageReal);
 
     private const uint TessellationStageBits = 0x7u;
 
@@ -1147,7 +1167,38 @@ public sealed partial class RenderExecutor
         }
 
         state.Programs = _pipelines.GetGraphicsPrograms(banks, targetExportMapping, state.PixelActive, state.Depth.HasTarget, state.StartInstanceUserData,
-            state.BaseVertexUserData);
+            state.BaseVertexUserData, SampleShadingOf(banks, ref state));
+    }
+
+    // The color attachments hold fewer samples than the depth attachment (RenderRecorder.AcquireAttachments sets ColorSamples
+    // for the same case): the draw shades once per pixel, so its pixel program must not read the sample id.
+    private static DrawSampleShading SampleShadingOf(RegisterBanks banks, ref DrawState state)
+    {
+        var mixed = HasMixedSamples(ref state);
+        var context = banks.Context;
+        var rasterSamples = 1u;
+        if (state.ColorCount != 0) rasterSamples = Math.Max(rasterSamples, state.Colors[0].Resolution.Samples);
+        if (state.Depth.HasTarget) rasterSamples = Math.Max(rasterSamples, state.Depth.Target.Target.Samples);
+        // PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE is bit 16; PA_SC_AA_CONFIG.MSAA_NUM_SAMPLES is a log2.
+        var aaSamples = 1u << Math.Min((int)context.AntialiasingConfig.SampleCountLog2, 4);
+        var readsSampleZero = PixelSampleZero.ReadsSampleZero(aaSamples, rasterSamples, mixed, ((context.ScanModeControl1 >> 16) & 1) != 0);
+        var shaderInterface = context.ShaderInterface;
+        var sampleZero = PixelSampleZero.Create(readsSampleZero, context.SampleLocations.Locations,
+            shaderInterface.PixelInputAddress, shaderInterface.PixelInputEnable, shaderInterface.BarycentricControl);
+        if (sampleZero != 0 && SharpEmu.HLE.BranchPathCounters.Enabled)
+            SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.SampleZeroDraws);
+        return new DrawSampleShading(mixed, sampleZero);
+    }
+
+    private static bool HasMixedSamples(ref DrawState state)
+    {
+        if (state.ColorCount == 0 || !state.Depth.HasTarget)
+        {
+            return false;
+        }
+
+        var colorSamples = state.Colors[0].Resolution.Samples;
+        return colorSamples != 0 && colorSamples < state.Depth.Target.Target.Samples;
     }
 
     [System.Runtime.CompilerServices.InlineArray(RenderingState.ColorAttachmentCapacity)]

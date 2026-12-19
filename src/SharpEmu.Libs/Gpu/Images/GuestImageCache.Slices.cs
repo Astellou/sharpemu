@@ -8,7 +8,20 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Images;
 
-public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request);
+// What a depth bind does to the target's aspects. The stencil plane is the guest's memory: the depth image claims it only when
+// the bind tests or writes stencil (the DB leaves it alone otherwise), and takes its GPU ownership only when stencil is written.
+public readonly record struct DepthTargetUse(ImageAspectFlags Writes, bool StencilTested)
+{
+    public static DepthTargetUse Full { get; } = new(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit, true);
+
+    public bool WritesAnyAspect => Writes != ImageAspectFlags.None;
+
+    public bool WritesStencil => (Writes & ImageAspectFlags.StencilBit) != 0;
+
+    public bool UsesStencil => StencilTested || WritesStencil;
+}
+
+public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request, DepthTargetUse? Depth = null);
 
 // Lookups and view acquisitions that only read the cache, for recording threads that run ahead of
 // the stream order; the mutations they skip are applied in stream order by ApplyUse.
@@ -207,6 +220,12 @@ public sealed partial class GuestImageCache
             return SliceLookupFailed(SliceLookupFailure.TargetAlias, request.Role);
         }
 
+        if (request.Role == ImageRole.ColorTarget && ColorTargetNeedsNewBacking(image, request))
+        {
+            result = ResourceSlotIdentifier.Invalid;
+            return SliceLookupFailed(SliceLookupFailure.Grow, request.Role);
+        }
+
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage)
         {
             if (request.Description.Metadata.Kind == MetadataKind.Dcc && request.Description.Metadata.Range.Size == 0 &&
@@ -319,7 +338,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (requested.TileMode != cachedInfo.TileMode || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
+            if (!requested.SameTiling(cachedInfo) || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
                 {
@@ -601,7 +620,7 @@ public sealed partial class GuestImageCache
 
         using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
-        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind)
+        if (image is null || !image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || ColorTargetNeedsNewBacking(image, request))
         {
             return false;
         }
@@ -621,7 +640,7 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    public bool TryPrepareDepthTargetViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view)
+    public bool TryPrepareDepthTargetViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use, out ImageView view)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         view = default;
@@ -668,18 +687,22 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.DepthStencil, request.Role);
             }
 
-            var association = ResourceSlotIdentifier.Invalid;
-            foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
+            // A bind that neither tests nor writes stencil claims no plane record (AcquireDepthTargetCore).
+            if (use.UsesStencil)
             {
-                if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
+                var association = ResourceSlotIdentifier.Invalid;
+                foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
                 {
-                    association = candidate;
+                    if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
+                    {
+                        association = candidate;
+                    }
                 }
-            }
 
-            if (!association.IsValid)
-            {
-                return SliceLookupFailed(SliceLookupFailure.DepthStencilAssociation, request.Role);
+                if (!association.IsValid)
+                {
+                    return SliceLookupFailed(SliceLookupFailure.DepthStencilAssociation, request.Role);
+                }
             }
         }
 
@@ -690,28 +713,48 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
-    // Whether TryClearImageFromBuffer would select an image for the fill without recording anything.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages)
+    // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
+    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
     {
-        if (!IsValidRange(address, size))
+        if (OverlapsRegisteredHtile(address, size))
+        {
+            return true;
+        }
+
+        if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
         {
             return false;
         }
 
         using var held = _lock.Read();
+        List<ResourceSlotIdentifier>? predicted = null;
         foreach (var imageIdentifier in CollectImagesInRange(address, size))
         {
             var image = _slots[imageIdentifier];
             var range = image.Description.Data;
             if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                (wholeImages || address > range.Address || address + size < range.Address + range.Size) &&
-                image.SafeToDownload && !image.RawWriteAfterGpuWrite)
+                (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
+                    address > range.Address || address + size < range.Address + range.Size) &&
+                image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
+                (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
             {
-                return true;
+                if (!SharpEmu.HLE.BranchPathCounters.Enabled)
+                {
+                    return true;
+                }
+
+                // Diagnostics keep scanning so every image that made the predicate true is named.
+                (predicted ??= []).Add(imageIdentifier);
             }
         }
 
-        return false;
+        if (predicted is null)
+        {
+            return false;
+        }
+
+        TracePredicted(caller, address, size, predicted.ToArray(), predicted.Select(id => _slots.TryGet(id)).ToArray());
+        return true;
     }
 
     public bool WouldClearImageFromBuffer(ulong address, ulong size, uint packedClear)
@@ -850,7 +893,7 @@ public sealed partial class GuestImageCache
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from
     // guest memory, GPU ownership, metadata registration and readback scheduling.
-    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         using var held = _lock.Hold();
@@ -872,7 +915,7 @@ public sealed partial class GuestImageCache
                 AcquireColorTargetCore(imageIdentifier, image, in request);
                 break;
             case ImageRole.DepthTarget:
-                AcquireDepthTargetCore(imageIdentifier, image, in request);
+                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true);
                 break;
             default:
                 throw SubmissionScheduler.Fatal($"The slice image role is invalid: role={request.Role}.");

@@ -113,6 +113,7 @@ public sealed partial class GpuCommandInterpreter
             }
 
             IndirectArguments?.Clear();
+            _host.NoteGuestSync();
             try
             {
                 _host.PrepareRecordedGpuFlip(QueueId, flip.Handle, flip.Index, id, flip.Mode, flip.Arg);
@@ -209,6 +210,12 @@ public sealed partial class GpuCommandInterpreter
             return 6;
         }
 
+        if (packet.Header == PacketHeader.Make(8, PacketOpcode.AcquireMemory))
+        {
+            AcquireMemory((payload[0] & AcquireCbDbActionMask) != 0 || (payload[6] & AcquireGcrCacheActionMask) != 0);
+            return 7;
+        }
+
         throw _host.Fatal($"The acquire-memory header is not supported: header=0x{packet.Header:X8} address=0x{packet.PacketAddress:X16}.");
     }
 
@@ -242,7 +249,11 @@ public sealed partial class GpuCommandInterpreter
                 }
                 _host.Flush();
                 if (VideoOut.VideoOutExports.IsAgcBufferSafe((int)payload[1], (int)payload[2],
-                    Address(payload[3], payload[4]), _displayWaitOrder)) _displayWaitAddress = 0;
+                    Address(payload[3], payload[4]), _displayWaitOrder))
+                {
+                    _displayWaitAddress = 0;
+                    _host.NoteGuestSync();
+                }
                 else Suspend();
                 return packet.Length - 1;
             }
@@ -350,6 +361,19 @@ public sealed partial class GpuCommandInterpreter
         if (Rendering.ScissorTrace.Instance is { Active: true } trace)
             trace.ContextOperation(SubmitId, QueueId, packet.PacketAddress, $"ClearState(flags=0x{payload[0]:X8})", TypedRegisters, before);
         return 1;
+    }
+
+    internal uint ContextControlPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        const uint EnableBits = 0x7FFFFFFFu;
+        RequireHeader(packet, PacketHeader.Make(3, PacketOpcode.ContextControl));
+        if ((payload[0] & EnableBits) != 0 || (payload[1] & EnableBits) != 0)
+        {
+            throw _host.Fatal(
+                $"The context-control packet enables register loads or shadowing, which are not emulated: load=0x{payload[0]:X8} shadow=0x{payload[1]:X8} address=0x{packet.PacketAddress:X16}.");
+        }
+
+        return 2;
     }
 
     internal uint ContextStatePacket(in PacketContext packet, ReadOnlySpan<uint> payload)

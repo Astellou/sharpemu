@@ -142,6 +142,31 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Equal(depthOffset, hostOffset);
     }
 
+    [Theory]
+    [InlineData(-10000f, 10000f, 0u, -10000f, 10000f)]
+    [InlineData(1f, 0.25f, 0u, 0.25f, 1f)]
+    [InlineData(0f, 1f, 0x0001_0000u, -float.MaxValue, float.MaxValue)]
+    public void DynamicState_ClampsDepthToTheGuestViewportBounds(
+        float zMin, float zMax, uint renderOverride, float expectedMinimum, float expectedMaximum)
+    {
+        var banks = Banks();
+        banks.Context.ScreenViewport.Primary.MinDepth = zMin;
+        banks.Context.ScreenViewport.Primary.MaxDepth = zMax;
+        banks.Context.DepthRenderOverride = DepthRenderOverrideRegisters.Decode(renderOverride);
+
+        var state = DrawAndTakeState(banks);
+
+        Assert.Equal((expectedMinimum, expectedMaximum), (state.DepthClampMin, state.DepthClampMax));
+    }
+
+    [Fact]
+    public void ClearedContext_HasDepthBoundsZeroToOne()
+    {
+        var viewport = new ScreenViewportRegisters().Primary;
+
+        Assert.Equal((0f, 1f), (viewport.MinDepth, viewport.MaxDepth));
+    }
+
     [Fact]
     public void DynamicState_ClipDisableUsesTheDeviceViewportLimit()
     {
@@ -556,12 +581,33 @@ public sealed class RenderExecutorStateTests : IDisposable
     }
 
     [Fact]
-    public void Attachments_SingleSampleColorWithMultisampledDepthIsFatal()
+    public void Attachments_SingleSampleColorWithMultisampledDepthSubstitutesWithoutTheExtensions()
     {
         var banks = Banks(withDepth: true);
         banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
-        var fatal = Assert.Throws<RenderExecutorFatalException>(() => _executor.DrawIndexed(1, banks, Indexed(3)));
-        Assert.Contains("color=1 depth=4", fatal.Message);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal(1, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(1u, rendering.SubstitutedColorSamples);
+        Assert.Equal(0u, rendering.ColorSamples);
+        Assert.Equal(4u, rendering.Samples);
+        Assert.Equal(1u, rendering.ColorAttachmentCount);
+    }
+
+    [Fact]
+    public void Attachments_SingleSampleColorWithMultisampledDepthKeepsTheExtensionPathWhenAvailable()
+    {
+        _host.SupportsMixedAttachmentSamples = true;
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 2);
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = _host.BegunRenderings[0];
+        Assert.Equal(0, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(0u, rendering.SubstitutedColorSamples);
+        Assert.Equal(1u, rendering.ColorSamples);
+        Assert.Equal(4u, rendering.Samples);
     }
 
     [Fact]

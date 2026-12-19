@@ -360,6 +360,9 @@ public sealed class GuestGpuMemory : IDisposable
 
     public static long LazyCoveredWrites => Interlocked.Read(ref _lazyCoveredWrites);
 
+    public bool OverlapsLazyRange(ulong address, ulong size) =>
+        new GuestSpan(address, size).IsValid && Volatile.Read(ref _lazySnapshot).Overlaps(address, size);
+
     public void RegisterLazyRange(ulong address, ulong size)
     {
         if (GuestGpuMemoryHook.Traces(address, size))
@@ -414,7 +417,8 @@ public sealed class GuestGpuMemory : IDisposable
             return false;
         }
 
-        return Volatile.Read(ref _spanSnapshot).Overlaps(address, size);
+        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
+        return snapshot.Overlaps(address, size);
     }
 
     // The host mapping takes the guest protection here; the views themselves are mapped read-write.

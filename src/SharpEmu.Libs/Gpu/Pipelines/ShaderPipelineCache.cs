@@ -103,12 +103,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     private ShaderSource PrepareSource(ulong codeAddress, ShaderStage stage, string label, uint[] userData, uint userDataBase, out ShaderHeaderEntry header,
-        ulong geometryPointer = 0)
+        ulong geometryPointer = 0, bool allowRawCode = false, uint rawScratchDwords = 0)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramSourceRead);
-        header = _registry.RequireEntry(codeAddress, label, userData);
+        header = _registry.RequireEntry(codeAddress, label, userData, allowRawCode, rawScratchDwords);
         return SourceOf(header, IdentityOf(header, codeAddress, label), stage, userData, userDataBase, geometryPointer);
     }
+
+    private static uint RawScratchDwords(bool scratchEnable, uint scratchRingSize) =>
+        scratchEnable ? ((scratchRingSize >> 12) & 0x1FFFu) * 256u / 32u : 0u;
+
+    private static bool RawScratchKnown(bool scratchEnable, uint scratchRingSize) =>
+        !scratchEnable || RawScratchDwords(true, scratchRingSize) != 0;
 
     internal static ShaderSource SourceOf(ShaderHeaderEntry header, ulong hash, ShaderStage stage, uint[] userData, uint userDataBase, ulong geometryPointer)
     {
@@ -141,11 +147,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // The header a pair found last stays its header while no shader was registered since.
     private ShaderSource PrepareSource(ulong codeAddress, ShaderStage stage, string label, uint[] userData, uint userDataBase, ref ShaderHeaderEntry? cached,
-        out ShaderHeaderEntry header, ulong geometryPointer = 0)
+        out ShaderHeaderEntry header, ulong geometryPointer = 0, bool allowRawCode = false, uint rawScratchDwords = 0)
     {
-        if (_registry.HasFrontend || cached is not { } known || known.Registrations != ShaderHeaderRegistry.Registrations)
+        if (_registry.HasFrontend || cached is not { RawCode: null } known || known.Registrations != ShaderHeaderRegistry.Registrations)
         {
-            var source = PrepareSource(codeAddress, stage, label, userData, userDataBase, out header, geometryPointer);
+            var source = PrepareSource(codeAddress, stage, label, userData, userDataBase, out header, geometryPointer, allowRawCode, rawScratchDwords);
             cached = header;
             return source;
         }
@@ -160,6 +166,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     internal ulong IdentityOf(ShaderHeaderEntry header, ulong codeAddress, string label)
     {
+        if (header.RawCode is not null)
+            return header.IdentityHash;
         if (header.Shader.Frontend is { } frontend)
             return ShaderIdentity.ComputeContent(_context.Memory, header.CodeRanges, label) ^ frontend.CacheDomain;
         var uses = header.IdentityUses;
@@ -194,8 +202,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private uint[]? ReadInputSemantics(RegisteredShader shader)
     {
-        var words = new uint[Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount)];
-        return words.Length == 0 || _context.Memory.TryRead(shader.InputSemanticsAddress, MemoryMarshal.AsBytes(words.AsSpan())) ? words : null;
+        var count = (int)Math.Min(shader.InputSemanticsCount, (uint)PixelInputInfo.InterpolatorCount);
+        return count == 0 ? [] : count <= shader.InputSemantics.Length ? shader.InputSemantics.AsSpan(0, count).ToArray() : null;
     }
 
     public GraphicsPrograms GetGraphicsPrograms(
@@ -213,6 +221,17 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         int startInstanceUserData,
         int baseVertexUserData = -1) =>
         GetGraphicsProgramsCore(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData);
+
+    // sampleShading: how the draw's pixel program reads its sample inputs (DrawSampleShading).
+    public GraphicsPrograms GetGraphicsPrograms(
+        RegisterBanks banks,
+        ReadOnlySpan<ColorComponentMap> targetExportMapping,
+        bool pixelActive,
+        bool depthBound,
+        int startInstanceUserData,
+        int baseVertexUserData,
+        DrawSampleShading sampleShading) =>
+        GetGraphicsProgramsCore(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData, sampleShading);
 
     public GraphicsPrograms GetMeshGraphicsPrograms(
         RegisterBanks banks,
@@ -315,14 +334,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private bool TryKeepGraphicsPrograms(RegisterBanks banks, KeptGraphicsPrograms kept, ulong programsStamp, ulong vertexUserDataStamp, ulong pixelUserDataStamp, ulong interfaceStamp,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive, bool depthBound, int startInstanceUserData, int baseVertexUserData,
-        out GraphicsPrograms programs)
+        DrawSampleShading sampleShading, out GraphicsPrograms programs)
     {
         programs = null!;
         if (_registry.HasFrontend)
             return false;
         if (kept.Programs is not { } previous || kept.ProgramsStamp != programsStamp || kept.VertexUserDataStamp != vertexUserDataStamp ||
             kept.PixelUserDataStamp != pixelUserDataStamp || kept.InterfaceStamp != interfaceStamp || kept.PixelActive != pixelActive ||
-            kept.DepthBound != depthBound || kept.StartInstanceUserData != startInstanceUserData || kept.BaseVertexUserData != baseVertexUserData ||
+            kept.DepthBound != depthBound || kept.SampleShading != sampleShading || kept.StartInstanceUserData != startInstanceUserData || kept.BaseVertexUserData != baseVertexUserData ||
             kept.Registrations != ShaderHeaderRegistry.Registrations || kept.ExportMappingCount != targetExportMapping.Length ||
             !targetExportMapping.SequenceEqual(kept.ExportMapping.AsSpan(0, kept.ExportMappingCount)))
         {
@@ -383,7 +402,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         bool pixelActive,
         bool depthBound,
         int startInstanceUserData,
-        int baseVertexUserData)
+        int baseVertexUserData,
+        DrawSampleShading sampleShading = default)
     {
         var programsStamp = banks.Stamp(RegisterStamp.ShaderPrograms);
         var vertexUserDataStamp = banks.Stamp(RegisterStamp.VertexUserData);
@@ -391,14 +411,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var interfaceStamp = banks.Stamp(RegisterStamp.ColorTargets, RegisterStamp.ShaderInterface);
         var keptGraphics = _keptGraphics ??= new KeptGraphicsPrograms();
         if (TryKeepGraphicsPrograms(banks, keptGraphics, programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp, targetExportMapping, pixelActive, depthBound, startInstanceUserData,
-            baseVertexUserData, out var keptPrograms))
+            baseVertexUserData, sampleShading, out var keptPrograms))
         {
             _graphicsKept.Increment();
             return keptPrograms;
         }
 
         return ResolveGraphicsPrograms(banks, targetExportMapping, pixelActive, depthBound, startInstanceUserData, baseVertexUserData,
-            programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp, keptGraphics, null);
+            programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp, keptGraphics, null, sampleShading);
     }
 
     private GraphicsPrograms ResolveGraphicsPrograms(
@@ -413,7 +433,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ulong pixelUserDataStamp,
         ulong interfaceStamp,
         KeptGraphicsPrograms? keptGraphics,
-        MeshDrawConfiguration? mesh)
+        MeshDrawConfiguration? mesh,
+        DrawSampleShading sampleShading = default)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
         var vertex = banks.Shader.Vertex;
@@ -439,7 +460,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var vertexUserData = KeptUserData(_vertexUserData = pair.VertexUserData, vertexUserDataStamp, programsStamp,
             vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount, vertex.ExportAddress, vertexLabel);
         var vertexSource = PrepareSource(vertex.ExportAddress, tessellated ? ShaderStage.TessellationEvaluation : mesh is null ? ShaderStage.Vertex : ShaderStage.Mesh, vertexLabel, vertexUserData,
-            VertexUserDataBase, ref pair.VertexHeader, out var vertexHeader, vertex.GeometryUserDataAddress);
+            VertexUserDataBase, ref pair.VertexHeader, out var vertexHeader, vertex.GeometryUserDataAddress,
+            allowRawCode: !tessellated && RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
+                (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
             mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false } };
         bool borrowedVertex = false, borrowedPixel = false;
@@ -458,7 +482,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         {
             var pixelUserData = KeptUserData(pair.PixelUserData, pixelUserDataStamp, programsStamp,
                 pixel.UserScalars, pixel.Resource2.UserScalarCount, pixel.Address, "pixel");
-            pixelSource = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", pixelUserData, userDataBase: 0, ref pair.PixelHeader, out var pixelHeader);
+            pixelSource = PrepareSource(pixel.Address, ShaderStage.Pixel, "pixel", pixelUserData, userDataBase: 0, ref pair.PixelHeader, out var pixelHeader,
+                allowRawCode: RawScratchKnown(pixel.Resource2.ScratchEnable, shaderInterface.ScratchRingSize),
+                rawScratchDwords: RawScratchDwords(pixel.Resource2.ScratchEnable, shaderInterface.ScratchRingSize));
             if (RenderTrace.Enabled)
                 RenderTrace.Write($"PixelDrawState shader=0x{pixelSource.Address:X16} hash=0x{pixelSource.Hash:X16} " +
                     $"user_data=[{string.Join(",", pixelSource.UserData.Select(word => $"{word:X8}"))}]");
@@ -476,7 +502,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var pushDataCursor = 0u;
         if (pixelSource is not null)
         {
-            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel);
+            var provokingVertexLast = _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast;
+            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading, provokingVertexLast);
             if (!TryPreparePairProgram(pixelSource, pixelOptions, pair.Pixel, pair.PixelInput.Info, 0, ref pushDataCursor, out pixelProgramHandle, out pixelStage))
                 return new GraphicsPrograms { Available = false };
         }
@@ -561,12 +588,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         };
         // A program with shader calls reads its call tables at every draw: its call records, targets and ready fallback can
         // change while its registers and resources stay the same.
-        if (keptGraphics is not null && pair.Vertex.Entry is not { HasShaderCalls: true } &&
+        if (keptGraphics is not null && !vertexSource.Registered.IsRawProgram && pixelSource?.Registered.IsRawProgram != true &&
+            pair.Vertex.Entry is not { HasShaderCalls: true } &&
             (pixelSource is null || pair.Pixel.Entry is not { HasShaderCalls: true }))
         {
             KeepGraphicsPrograms(keptGraphics, programs, programsStamp, vertexUserDataStamp, pixelUserDataStamp, interfaceStamp,
                 blendDependent ? banks.Stamp(RegisterStamp.PipelineState) : 0, pixelActive ? PixelOutputBlend(context) : 0, targetExportMapping, pixelActive,
                 depthBound, startInstanceUserData, baseVertexUserData, ShaderHeaderRegistry.Registrations);
+            keptGraphics.SampleShading = sampleShading;
         }
 
         return programs;
@@ -595,7 +624,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var planned = MeshDrawPlanner.Create(vertex, shaderInterface, context, userConfig,
             _host.MeshLimits, _host.MeshSubgroupSize);
         if (planned is not { } configuration) return null;
-        var registered = _registry.Require(vertex.ExportAddress, "mesh");
+        var registered = _registry.RequireEntry(vertex.ExportAddress, "mesh",
+            allowRawCode: RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
+                RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages),
+            rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize)).Shader;
         return new MeshDrawConfiguration
         {
             Execution = configuration.Execution,
@@ -634,7 +666,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (kept.Entry is { } entry && staticInputs is not null && ReferenceEquals(kept.StaticInputs, staticInputs) && kept.Hash == source.Hash &&
             kept.UserDataCount == source.UserData.Length && kept.RequiredOutputs == requiredOutputs && kept.StartInstance == startInstance && kept.BaseVertex == baseVertex &&
             kept.IeeeMode == ieeeMode && kept.PackedParameterMask == options.PackedParameterMask &&
-            kept.Registrations == ShaderHeaderRegistry.Registrations)
+            kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState &&
+            kept.ProvokingVertexLast == options.PixelProvokingVertexLast && kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
             _pairEntryHits.Increment();
             if (_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out program, out stage, out var rejection))
@@ -662,6 +695,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.StartInstance = startInstance;
         kept.BaseVertex = baseVertex;
         kept.IeeeMode = ieeeMode;
+        kept.PerPixelSamples = options.PixelPerPixelSampleInputs;
+        kept.SampleZeroState = options.PixelSampleZeroState;
+        kept.ProvokingVertexLast = options.PixelProvokingVertexLast;
         kept.Registrations = ShaderHeaderRegistry.Registrations;
         return true;
     }
@@ -1228,6 +1264,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             out var systemRegisters, out var decoded);
         if (program.ImageCopy is not null)
             return program;
+        if (source is { Registered.IsRawProgram: true })
+            return WithPrediction(program, decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null, source, systemRegisters,
+                compute, dimensionX, dimensionY, dimensionZ, indirect);
         if (kept is null)
         {
             if (keptList.Count == KeptComputesPerShader)
@@ -1354,6 +1393,45 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
             ? kept
             : null;
+    }
+
+    internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
+    {
+        if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
+        {
+            return Diagnostics.DispatchRunTally.Deferral.NoKept;
+        }
+
+        var registrations = ShaderHeaderRegistry.Registrations;
+        KeptComputeProgram? kept = null;
+        var gpuThreadCounts = false;
+        foreach (var candidate in keptList)
+        {
+            if (candidate.Registrations != registrations || candidate.DispatchInitiator != dispatchInitiator ||
+                !SameComputeShape(candidate.Registers, compute))
+            {
+                continue;
+            }
+
+            if (candidate.GpuThreadCounts)
+            {
+                gpuThreadCounts = true;
+                continue;
+            }
+
+            kept = candidate;
+            break;
+        }
+
+        if (kept is not { Entry: { } entry, Source: not null })
+        {
+            return gpuThreadCounts ? Diagnostics.DispatchRunTally.Deferral.GpuThreadCounts : Diagnostics.DispatchRunTally.Deferral.NoKept;
+        }
+
+        return entry.HasShaderCalls ? Diagnostics.DispatchRunTally.Deferral.ShaderCalls
+            : kept.Kernel is not null ? Diagnostics.DispatchRunTally.Deferral.Kernel
+            : !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan) ? Diagnostics.DispatchRunTally.Deferral.NotFast
+            : Diagnostics.DispatchRunTally.Deferral.NoKept;
     }
 
     // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
@@ -1503,7 +1581,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramPreparation);
         var userData = UserData(compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, compute.Address, "compute").ToArray();
-        var source = PrepareSource(compute.Address, ShaderStage.Compute, "compute", userData, userDataBase: 0, out _);
+        var source = PrepareSource(compute.Address, ShaderStage.Compute, "compute", userData, userDataBase: 0, out _,
+            allowRawCode: RawScratchKnown(compute.ScratchEnable, compute.ScratchRingSize),
+            rawScratchDwords: RawScratchDwords(compute.ScratchEnable, compute.ScratchRingSize));
         var program = _programs.Decode(source);
         var systemRegisters = DecodeComputeSystemRegisters(compute);
         resolvedSource = source;
@@ -1899,10 +1979,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var mode = context.RasterMode;
         parameters.NegativeOneToOne = !context.Clip.DirectXClipSpace;
         parameters.DepthClipEnable = context.Clip.IsZClipEnabled;
+        parameters.ProvokingVertexLast = mode.ProvokingVertexLast;
         parameters.Topology = topology;
         parameters.PrimitiveRestartEnable = primitiveRestartEnabled;
         parameters.Samples = samples;
-        parameters.SampleShadingEnable = pixelActive && samples > 1 && pixelInput!.SampleShading;
+        // Mixed attachments: the pixel program runs per pixel into the smaller color attachments.
+        parameters.ColorSamples = rendering.ColorSamples;
+        parameters.SampleShadingEnable = pixelActive && samples > 1 && rendering.ColorSamples == 0 && rendering.SubstitutedColorSamples == 0 && pixelInput!.SampleShading;
         parameters.AlphaToCoverageEnable = pixelActive && context.ShaderInterface.AlphaToMask;
         parameters.WithDepth = withDepth;
         parameters.DepthBoundsTestEnable = depthState.DepthBoundsTestEnabled;
@@ -2091,6 +2174,7 @@ internal sealed class KeptGraphicsPrograms
     public long Registrations;
     public bool PixelActive;
     public bool DepthBound;
+    public DrawSampleShading SampleShading;
     public int StartInstanceUserData;
     public int BaseVertexUserData;
     public int ExportMappingCount;
@@ -2128,6 +2212,9 @@ internal sealed class GraphicsPairStage
     public int StartInstance;
     public int BaseVertex;
     public bool IeeeMode;
+    public bool PerPixelSamples;
+    public ulong SampleZeroState;
+    public bool ProvokingVertexLast;
     public long Registrations;
 }
 
@@ -2188,17 +2275,21 @@ internal sealed class KeptPixelInput
     public uint PackedParameterMask;
     internal StageCompileOptions? CompileOptions;
 
-    internal StageCompileOptions OptionsFor(PixelInputInfo draw, Gen5PixelOutputBinding[] outputs, ShaderInterfaceRegisters registers, bool borrowed = false)
+    internal StageCompileOptions OptionsFor(PixelInputInfo draw, Gen5PixelOutputBinding[] outputs, ShaderInterfaceRegisters registers,
+        bool borrowed = false, DrawSampleShading sampleShading = default, bool provokingVertexLast = false)
     {
         var reuse = Info is not null && borrowed;
         if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.IeeeMode == draw.IeeeMode &&
             ReferenceEquals(options.PixelOutputs, outputs) && options.PixelInputEnable == registers.PixelInputEnable &&
-            options.PixelInputAddress == registers.PixelInputAddress)
+            options.PixelInputAddress == registers.PixelInputAddress && options.PixelPerPixelSampleInputs == sampleShading.Mixed &&
+            options.PixelSampleZeroState == sampleShading.SampleZero && options.PixelProvokingVertexLast == provokingVertexLast)
             return options;
         var result = new StageCompileOptions
         {
             PixelInfo = reuse ? draw.WithoutStage() : draw, PixelOutputs = outputs,
             PixelInputEnable = registers.PixelInputEnable, PixelInputAddress = registers.PixelInputAddress,
+            PixelPerPixelSampleInputs = sampleShading.Mixed, PixelSampleZeroState = sampleShading.SampleZero,
+            PixelProvokingVertexLast = provokingVertexLast,
         };
         if (reuse) CompileOptions = result;
         return result;

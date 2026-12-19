@@ -17,7 +17,7 @@ namespace SharpEmu.GUI;
 /// </summary>
 internal static class GameLibraryCache
 {
-    private const int CurrentVersion = 1;
+    private const int CurrentVersion = 2;
 
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
@@ -38,8 +38,8 @@ internal static class GameLibraryCache
         public string? CoverPath { get; set; }
         public string? BackgroundPath { get; set; }
         public bool CompatibilityMode { get; set; }
-        public bool NeedsInstall { get; set; }
         public bool SupportsPs5Pro { get; set; }
+        public bool IsHomebrew { get; set; }
     }
 
     internal sealed class CacheDocument
@@ -93,8 +93,8 @@ internal static class GameLibraryCache
                     Existing(cached.CoverPath),
                     Existing(cached.BackgroundPath),
                     cached.CompatibilityMode,
-                    cached.NeedsInstall,
-                    cached.SupportsPs5Pro));
+                    cached.SupportsPs5Pro,
+                    cached.IsHomebrew));
             }
         }
         catch (Exception exception)
@@ -162,8 +162,8 @@ internal static class GameLibraryCache
                     CoverPath = game.CoverPath,
                     BackgroundPath = game.BackgroundPath,
                     CompatibilityMode = game.CompatibilityMode,
-                    NeedsInstall = game.NeedsInstall,
                     SupportsPs5Pro = game.SupportsPs5Pro,
+                    IsHomebrew = game.IsHomebrew,
                 });
             }
 

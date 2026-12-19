@@ -1160,8 +1160,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            // Only a T# the image cache can make an image of now: an unfilled record, or a texture whose memory is not
-            // mapped yet, waits for a shader to mark it as before.
+            // Only a T# the image cache can make an image of now: an unfilled record, a texture whose memory is not mapped
+            // yet, or words that are not a T# a sample could read (CanMakeImageOf) wait for a shader to mark it as before.
             TextureRequestResolution resolution;
             try
             {
@@ -1175,7 +1175,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (!_imageCache.IsBackedImageRange(resolution.Request.Description.Data))
+            if (!_imageCache.CanMakeImageOf(resolution.Request))
             {
                 return;
             }
@@ -1529,7 +1529,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // True when the entry's words changed and it was resolved again.
-        private bool RevalidateHeapEntry(HeapEntry entry, ReadOnlySpan<uint> words)
+        private bool RevalidateHeapEntry(HeapEntry entry, scoped ReadOnlySpan<uint> words)
         {
             if (_heapRevalidationTouches && entry.Image is { } image && _imageCache.TryGetImage(entry.ImageIdentifier, out var found) &&
                 ReferenceEquals(found, image))
@@ -1802,14 +1802,23 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var request = resolution.Request;
             // The record of a table may hold no T# the guest uses (a record it has not filled, one whose memory it uses
-            // for other data by now, or the T# of a texture it has unloaded): words that name no mapped guest memory are
-            // no image for now.
-            if (!_imageCache.IsBackedImageRange(request.Description.Data))
+            // for other data by now, or the T# of a texture it has unloaded): words whose texels are not all mapped
+            // (HoldsMappedTexels) are no image for now. The GPU reads a T# only when a shader samples it, and a game
+            // samples no texture it has unloaded.
+            if (!_imageCache.HoldsMappedTexels(request.Description))
             {
                 // A call record can name the texture before the guest maps its backing.
                 entry.Request = request;
                 var valid = ImageDescription.IsValidRange(request.Description.Data);
                 (valid ? HeapUnbacked : HeapInvalid).Increment();
+                return default;
+            }
+
+            // A record the scan resolved can change to words that are no T# a sample could read; until a shader marks it, the
+            // element drops them as the scan does (RevalidateHeapEntry removes it). A marked record's T# is looked up as is.
+            if (IsScanOnly(entry) && !_imageCache.CanMakeImageOf(request))
+            {
+                HeapInvalid.Increment();
                 return default;
             }
 

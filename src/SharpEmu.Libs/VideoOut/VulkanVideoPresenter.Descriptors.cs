@@ -655,7 +655,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (memo.Sources[index].MappedSize != 0)
                     {
-                        PublishImagesUnderWrite(buffers[index], memo.Sources[index].Descriptor.Address, memo.Sources[index].MappedSize);
+                        PublishImagesUnderAccess(buffers[index], memo.Sources[index].Descriptor.Address, memo.Sources[index].MappedSize);
                     }
                 }
             }
@@ -811,6 +811,42 @@ internal static unsafe partial class VulkanVideoPresenter
             (image.ColorCompareView >= 0 && RuntimeDepthCompare.UsesColor(words)) ||
             (image.NativeCompareView >= 0 && !RuntimeDepthCompare.UsesColor(words)) ? NullImageWords : words;
 
+        // One warning per distinct shader, image slot and descriptor, with no total cap.
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Image, string Words), byte> _skippedTextureWarnings = new();
+
+        // A direct binding is held to the rule the bindless heap applies (RejectInvalidDescriptors): the console reads a
+        // T# only when an image instruction runs, and games leave words that describe no texture in slots their shaders
+        // skip. Such a descriptor binds as null; a shader that did sample it would fault on the console too.
+        private static TextureRequestResolution ResolveDirectTexture(uint[] words, ShaderImageShape shape, ShaderProgramInfo program, int index)
+        {
+            try
+            {
+                using (ImageRequestBuilders.RejectInvalidDescriptors())
+                {
+                    var resolution = program.Frontend is { } frontend
+                        ? frontend.ResolveTexture(words, shape, program.Hash, index)
+                        : ImageRequestBuilders.Texture(words, shape, program.Hash, index);
+                    resolution.Request.Description.Validate();
+                    return resolution;
+                }
+            }
+            catch (TextureDescriptorRejectedException rejection)
+            {
+                if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                    SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.NullDirectTextureSkips);
+                ReportSkippedTexture(program, index, words, rejection.Message);
+                return ImageRequestBuilders.Texture(new uint[8], shape, program.Hash, index);
+            }
+        }
+
+        private static void ReportSkippedTexture(ShaderProgramInfo program, int index, uint[] words, string reason)
+        {
+            var text = string.Join(",", words.Select(word => word.ToString("X8")));
+            if (_skippedTextureWarnings.TryAdd((program.Hash, index, text), 0))
+                Console.Error.WriteLine($"[GPU][WARN] Texture descriptor that describes no texture binds as null: hash=0x{program.Hash:X16} " +
+                    $"image={index} words={text} reason={reason}");
+        }
+
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index)
         {
             if (words.Length < 4)
@@ -834,11 +870,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 memo = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(memos, key);
                 known = true;
             }
-            var originalResolution = known
-                ? memo.OriginalResolution
-                : program.Frontend is { } frontend
-                    ? frontend.ResolveTexture(words, shape, program.Hash, index)
-                    : ImageRequestBuilders.Texture(words, shape, program.Hash, index);
+            var originalResolution = known ? memo.OriginalResolution : ResolveDirectTexture(words, shape, program, index);
             TraceImageLookup(image, words, program, index, originalResolution.Request);
             CompleteOverlappingPublications(originalResolution.Request.Description.Data.Address,
                 originalResolution.Request.Description.Data.Size, includeLabels: false);
@@ -1382,7 +1414,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var size = ClampMappedSize(range.Base, range.Size);
                 if (range.Written)
                 {
-                    PublishImagesUnderWrite(formatted: false, range.Base, size);
+                    PublishImagesUnderAccess(formatted: false, written: true, range.Base, size);
                 }
 
                 if (!found)
@@ -1517,30 +1549,41 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Publishing a partly written image can grow a buffer past this range:
         // every stage prepares here before any stage takes a buffer handle.
-        private void PublishImagesUnderWrite(BufferResource resource, ulong address, ulong size)
-        {
-            if (resource.Written)
-            {
-                PublishImagesUnderWrite(resource.Formatted, address, size);
-            }
-        }
+        // A read-only binding takes the same images as a raw write: the shader reads their bytes from memory.
+        private void PublishImagesUnderAccess(BufferResource resource, ulong address, ulong size) =>
+            PublishImagesUnderAccess(resource.Formatted, resource.Written, address, size);
 
-        private void PublishImagesUnderWrite(bool formatted, ulong address, ulong size)
+        private void PublishImagesUnderAccess(bool formatted, bool written, ulong address, ulong size)
         {
+            // Only a formatted write takes whole images; every other access publishes partly covered or exactly named ones.
+            var wholeImages = formatted && written;
             if (_worker)
             {
-                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages: formatted))
+                // Whether its words are stale is the render thread's to decide in stream order, as are the binds before this one.
+                if (_imageCache.OverlapsRegisteredHtile(address, size))
                 {
+                    throw Serial("htile read", resumable: true);
+                }
+
+                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
+                    caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead"))
+                {
+                    if (SharpEmu.HLE.BranchPathCounters.Enabled)
+                        SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
                     throw Serial("image publication", resumable: true);
                 }
             }
-            else if (formatted)
+            else if (wholeImages)
             {
                 _imageCache.PublishImagesUnderFormattedWrite(address, size);
             }
-            else
+            else if (written)
             {
                 _imageCache.PublishImagesUnderRawWrite(address, size);
+            }
+            else
+            {
+                _imageCache.PublishImagesUnderRawRead(address, size);
             }
         }
 
@@ -1589,15 +1632,18 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
-                var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index);
-                PublishImagesUnderWrite(prepared.Resources.Info.Buffers[index], descriptor.Address, size);
+                // A remembered sparse range keeps its marker: its size runs over unmapped pages.
+                var sparse = remembered && memo.Buffer == GuestBufferCache.SparseBindingId;
+                var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse);
+                PublishImagesUnderAccess(prepared.Resources.Info.Buffers[index], descriptor.Address, size);
                 if (remembered && memo.RegionStamp == _bufferCache.RegionStamp(descriptor.Address, requested))
                 {
                     sources[index] = (descriptor, memo.Buffer, memo.Size);
                     continue;
                 }
 
-                var buffer = FindBuffer(descriptor.Address, size);
+                // A sparse range has no single cache buffer until it is bound (ObtainStorageBuffer).
+                var buffer = sparse ? GuestBufferCache.SparseBindingId : FindBuffer(descriptor.Address, size);
                 sources[index] = (descriptor, buffer, size);
                 memo = new BufferSourceMemo(descriptor.Address, requested, _bufferCache.RegionStamp(descriptor.Address, requested), spans, buffer, size);
             }
@@ -1949,7 +1995,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"A storage buffer range or the device alignment is unsupported: buffer={slot} size=0x{size:X} alignment={alignment} hash=0x{program.Hash:X16}.");
             }
 
-            var (buffer, offset, available) = ObtainStorageBuffer(address, size, resource, bufferIdentifier, program.Hash, marksWrittenPages);
+            var (buffer, offset, available) = ObtainStorageBuffer(address, ref size, resource, bufferIdentifier, program.Hash, marksWrittenPages);
             var bufferHandle = buffer.Handle;
             _presenter.TraceBufferParameter(program.Hash, slot, address, size, bufferHandle.Handle, offset, resource.Written);
             var alignedOffset = offset - offset % alignment;
@@ -1966,14 +2012,36 @@ internal static unsafe partial class VulkanVideoPresenter
                 StorageBufferViewRange(size + adjustment, available + adjustment, maxRange));
         }
 
-        private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ulong size, BufferResource resource,
+        // size shrinks to the mapped prefix when a sparse range finds no arena.
+        private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ref ulong size, BufferResource resource,
             ResourceSlotIdentifier bufferIdentifier, ulong programHash, bool marksWrittenPages = false)
         {
+            if (bufferIdentifier == GuestBufferCache.SparseBindingId)
+            {
+                if (_worker)
+                {
+                    throw Serial("sparse buffer", resumable: true);
+                }
+
+                if (_bufferCache.ObtainSparseBinding(address, size) is { } sparse)
+                {
+                    if (_holdingStorage)
+                    {
+                        _stageStorage.Add(new HeldStorage(address, size, resource, sparse.Buffer, sparse.Offset));
+                    }
+
+                    return sparse;
+                }
+
+                size = MappedPrefix(address, size);
+                bufferIdentifier = default;
+            }
+
             var obtained = _worker
                 ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written)
                 : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash,
                     marksWrittenPages: marksWrittenPages) is var found
-                    ? (found.Buffer, found.Offset, found.Buffer.Size - found.Offset) : default);
+                    ? (found.Buffer, found.Offset, found.Buffer.RangeEndOffset - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
             if (!_worker && resource.Written && resource.Formatted)
@@ -2036,7 +2104,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var bias = 0u;
                 if (descriptor.Address != 0 && size != 0)
                 {
-                    var (buffer, offset, available) = ObtainStorageBuffer(descriptor.Address, size, info.Buffers[index], bufferIdentifier, program.Hash);
+                    var (buffer, offset, available) = ObtainStorageBuffer(descriptor.Address, ref size, info.Buffers[index], bufferIdentifier, program.Hash);
                     _presenter.TraceBufferParameter(program.Hash, index, descriptor.Address, size, buffer.Handle.Handle, offset, info.Buffers[index].Written);
                     var exact = buffer.DeviceAddress + offset;
                     bias = (uint)(exact % sizeof(uint));
@@ -2420,6 +2488,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
+                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage);
                         Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
                     }
 

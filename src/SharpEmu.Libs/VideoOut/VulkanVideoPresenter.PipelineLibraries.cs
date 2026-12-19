@@ -62,7 +62,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private DynamicState[]? _baseDynamicStates;
 
         // Tests: told the set layouts 0, 1 and 2 of each layout CreateLibraryPipelineLayout makes.
-        internal Action<DescriptorSetLayout, DescriptorSetLayout, DescriptorSetLayout>? LibraryLayoutCreatedForTest;
+        internal Action<DescriptorSetLayout, DescriptorSetLayout, DescriptorSetLayout>? LibraryLayoutCreatedForTest = null;
 
         private DynamicState[] BaseDynamicStates => _baseDynamicStates ??= BuildBaseDynamicStates();
 
@@ -85,6 +85,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 DynamicState.StencilTestEnableExt,
                 DynamicState.StencilOpExt,
             };
+            if (_supportsGuestDepthClamp)
+            {
+                states.Add(DynamicState.DepthClampRangeExt);
+            }
+
             if (_supportsDepthBounds)
             {
                 states.Add(DynamicState.DepthBoundsTestEnableExt);
@@ -370,7 +375,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // graphics prewarm builds it from a recorded state: both compile one create info through the pipeline cache.
         private Pipeline CompilePreRasterizationPart(GraphicsPipelineCreateInfo* info, RenderPipelineEntry entry, string label)
         {
-            var state = PreRasterizationStateOf(info);
+            var state = PreRasterizationStateOf(info, entry.Description!.StaticParameters.ProvokingVertexLast);
             var taskIndex = StageIndex(info, ShaderStageFlags.TaskBitExt);
             var controlIndex = StageIndex(info, ShaderStageFlags.TessellationControlBit);
             var evaluationIndex = StageIndex(info, ShaderStageFlags.TessellationEvaluationBit);
@@ -401,7 +406,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private static PreRasterizationState PreRasterizationStateOf(GraphicsPipelineCreateInfo* info)
+        private static PreRasterizationState PreRasterizationStateOf(GraphicsPipelineCreateInfo* info, bool provokingVertexLast)
         {
             var raster = info->PRasterizationState;
             var viewport = info->PViewportState;
@@ -411,9 +416,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 (int)raster->FrontFace,
                 raster->DepthClampEnable,
                 raster->RasterizerDiscardEnable,
-                raster->PNext is not null && ((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable,
-                viewport->PNext is not null && ((PipelineViewportDepthClipControlCreateInfoEXT*)viewport->PNext)->NegativeOneToOne);
+                HasRasterizationDepthClip(raster) && ((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable,
+                viewport->PNext is not null && ((PipelineViewportDepthClipControlCreateInfoEXT*)viewport->PNext)->NegativeOneToOne,
+                provokingVertexLast);
         }
+
+        private static bool HasRasterizationDepthClip(PipelineRasterizationStateCreateInfo* raster) =>
+            raster->PNext is not null && ((BaseInStructure*)raster->PNext)->SType == StructureType.PipelineRasterizationDepthClipStateCreateInfoExt;
 
         // A pre-rasterization part from its stage (and a task stage), a rasterization state and its layout. It takes no
         // attachment formats, which belong to the color outputs part, so the graphics prewarm builds the same create
@@ -448,15 +457,21 @@ internal static unsafe partial class VulkanVideoPresenter
                 ViewportCount = 1,
                 ScissorCount = 1,
             };
+            var provokingVertex = new PipelineRasterizationProvokingVertexStateCreateInfoEXT
+            {
+                SType = StructureType.PipelineRasterizationProvokingVertexStateCreateInfoExt,
+                ProvokingVertexMode = ProvokingVertexModeEXT.LastVertexExt,
+            };
             var depthClip = new PipelineRasterizationDepthClipStateCreateInfoEXT
             {
                 SType = StructureType.PipelineRasterizationDepthClipStateCreateInfoExt,
+                PNext = state.ProvokingVertexLast ? &provokingVertex : null,
                 DepthClipEnable = state.DepthClipEnable,
             };
             var rasterization = new PipelineRasterizationStateCreateInfo
             {
                 SType = StructureType.PipelineRasterizationStateCreateInfo,
-                PNext = _supportsDepthClipEnable ? &depthClip : null,
+                PNext = _supportsDepthClipEnable ? &depthClip : depthClip.PNext,
                 DepthClampEnable = state.DepthClampEnable,
                 RasterizerDiscardEnable = state.RasterizerDiscardEnable,
                 PolygonMode = (PolygonMode)state.PolygonMode,
@@ -854,10 +869,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var viewport = info->PViewportState;
             var clipControl = viewport->PNext is null ? "-" : ((bool)((PipelineViewportDepthClipControlCreateInfoEXT*)viewport->PNext)->NegativeOneToOne).ToString();
             var raster = info->PRasterizationState;
-            var depthClip = raster->PNext is null ? "-" : ((bool)((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable).ToString();
+            var depthClip = HasRasterizationDepthClip(raster) ? ((bool)((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable).ToString() : "-";
             return $"pr;{LibraryShaderKey(stage.Module.Handle)};{_heapSetLayout.Handle:X};{(int)stage.Stage};{(int)stage.Flags}{task};{entry.VertexSetSignature};" +
                 $"{clipControl};{(int)raster->PolygonMode};{(int)raster->CullMode};{(int)raster->FrontFace};{depthClip};" +
-                $"{(bool)raster->DepthClampEnable};{(bool)raster->RasterizerDiscardEnable};" +
+                $"{(bool)raster->DepthClampEnable};{(bool)raster->RasterizerDiscardEnable};{entry.Description!.StaticParameters.ProvokingVertexLast};" +
                 DynamicKey(dynamicState);
         }
 
@@ -889,6 +904,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
             builder.Append(";z").Append((int)rendering->DepthAttachmentFormat).Append(',').Append((int)rendering->StencilAttachmentFormat)
                 .Append(';').Append(MultisampleKey(info->PMultisampleState)).Append(";d").Append(DynamicKey(info->PDynamicState));
+            // Mixed attachment samples chain behind the rendering info.
+            if (rendering->PNext is not null && ((BaseInStructure*)rendering->PNext)->SType == StructureType.AttachmentSampleCountInfoAmd)
+            {
+                var samples = (AttachmentSampleCountInfoAMD*)rendering->PNext;
+                builder.Append(";m").Append((int)samples->DepthStencilAttachmentSamples);
+                for (var index = 0; index < samples->ColorAttachmentCount; index++)
+                {
+                    builder.Append(',').Append((int)samples->PColorAttachmentSamples[index]);
+                }
+            }
+
             return builder.ToString();
         }
 
