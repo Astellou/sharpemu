@@ -8,6 +8,7 @@ public sealed class TrackedRegion
 {
     private const ulong PageBytes = TrackerLayout.PageBytes;
     private const ulong BlockBytes = TrackerLayout.BlockBytes;
+    private const int PagesPerBlock = TrackerLayout.PagesPerBlock;
 
     private readonly PageGuard _pages;
     private PageMask _cpuDirty;
@@ -51,6 +52,7 @@ public sealed class TrackedRegion
         _readable.Fill();
         _summary?.Set(BaseAddress / BlockBytes, dirty: true);
         _summary?.NoteDirtied();
+        _owner?.JournalCpuDirty(BaseAddress / BlockBytes, 0, PagesPerBlock);
     }
 
     public RegionLock Lock { get; } = new();
@@ -162,6 +164,7 @@ public sealed class TrackedRegion
         foreach (var (runStart, runEnd) in new PageMask(~_cpuDirty, start, end))
         {
             _protectedWhileDirty.SetRange(runStart, runEnd);
+            _owner?.JournalCpuDirty(BaseAddress / BlockBytes, runStart, runEnd);
         }
 
         _cpuDirty.SetRange(start, end);
@@ -185,6 +188,10 @@ public sealed class TrackedRegion
         if (enable && side == WriteOrigin.Cpu)
         {
             _protectedWhileDirty.UnsetRange(start, end);
+            foreach (var (runStart, runEnd) in new PageMask(~bits, start, end))
+            {
+                _owner?.JournalCpuDirty(BaseAddress / BlockBytes, runStart, runEnd);
+            }
         }
 
         if (enable && side == WriteOrigin.Gpu)
@@ -297,6 +304,7 @@ public sealed class TrackedRegion
         {
             _protectedWhileDirty.UnsetRange(runStart, runEnd);
             _cpuDirty.SetRange(runStart, runEnd);
+            _owner?.JournalCpuDirty(BaseAddress / BlockBytes, runStart, runEnd);
         }
 
         UpdateCpuProtection();

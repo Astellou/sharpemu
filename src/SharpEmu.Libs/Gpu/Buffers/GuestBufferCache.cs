@@ -1485,6 +1485,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public long Observation = -1;
         public GuestPageTracker.SweepPlan? Plan;
         public bool PlanBuilt;
+        public long Journal = -1;
 
         public void Reset(ulong mapping, ulong fullMapping)
         {
@@ -1498,6 +1499,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Observation = -1;
             Plan = null;
             PlanBuilt = false;
+            Journal = -1;
         }
     }
 
@@ -1643,26 +1645,89 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
 
                 // The buffers' copies are collected as the sweep visits them and staged when it ends.
+                var sweepStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                var walkStarted = 0L;
                 _sweepActive = true;
                 _inDeviceAddressSweep = true;
                 try
                 {
+                    walkStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     if (state.Plan is { } plan && _bufferPages.Complete)
                     {
                         _handleWindows.Sort();
                         // Only a registered buffer has anything to upload, so only the pages buffers cover are looked at.
-                        _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, _uploadClearedRun ??= UploadClearedRun,
-                            _flushClearedRuns ??= FlushClearedRuns);
+                        var upload = _uploadClearedRun ??= UploadClearedRun;
+                        var flush = _flushClearedRuns ??= FlushClearedRuns;
+                        if (state.Swept && state.Journal >= 0 && registrations == state.Registrations)
+                        {
+                            // The sweep already ran for this mapping and the registered set did not
+                            // change since: consume the CPU-dirty transitions recorded since it, instead
+                            // of re-probing every covered block. Entries are merged per block in bounded
+                            // batches so the takes, protections and uploads keep the walk's coalesced
+                            // granularity. The anchor is read before anything is taken: later
+                            // transitions keep later sequences. A registration change can grow the
+                            // coverage over pages dirtied before the anchor, so it takes the full walk.
+                            var anchor = _tracker.CpuDirtyJournalEnd;
+                            var stale = anchor - state.Journal > GuestPageTracker.JournalCapacity;
+                            var sequence = state.Journal;
+                            while (!stale && sequence < anchor)
+                            {
+                                var batchEnd = Math.Min(anchor, sequence + JournalBatchEntries);
+                                _journalScratchCount = 0;
+                                for (; sequence < batchEnd; sequence++)
+                                {
+                                    if (!_tracker.TryGetCpuDirtyJournalEntry(sequence, out var block, out var first, out var last))
+                                    {
+                                        stale = true;
+                                        break;
+                                    }
+
+                                    Interlocked.Increment(ref BdaJournalEntries);
+                                    var slot = FindJournalScratchSlot(block);
+                                    _journalScratchPages[slot].SetRange(first, last);
+                                }
+
+                                if (!stale)
+                                {
+                                    for (var slot = 0; slot < _journalScratchCount; slot++)
+                                    {
+                                        _tracker.TakeJournalCpuDirtyPages(plan, _bufferPages, _journalScratchBlocks[slot], _journalScratchPages[slot], upload);
+                                    }
+
+                                    flush();
+                                }
+                            }
+
+                            if (stale)
+                            {
+                                _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, upload, flush);
+                            }
+
+                            state.Journal = stale ? -1 : anchor;
+                        }
+                        else
+                        {
+                            var anchor = _tracker.CpuDirtyJournalEnd;
+                            _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, upload, flush);
+                            state.Journal = anchor;
+                        }
                     }
                     else
                     {
                         var upload = _uploadDirtyBuffersInRange ??= UploadDirtyBuffersInRange;
                         for (var index = 0; index < spans.Count; index++)
                             _tracker.ForEachPossiblyCpuDirtyRange(spans[index].Address, spans[index].Size, upload);
+
+                        state.Journal = -1;
                     }
                 }
                 finally
                 {
+                    if (walkStarted != 0)
+                    {
+                        Interlocked.Add(ref BdaSweepWalkTicks, System.Diagnostics.Stopwatch.GetTimestamp() - walkStarted);
+                    }
+
                     DiscardClearedRuns();
                     _sweepActive = false;
                     try
@@ -1677,6 +1742,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                             CloseSweepBarrier();
                         }
                     }
+                }
+
+                if (sweepStarted != 0)
+                {
+                    Interlocked.Add(ref BdaSweepTicks, System.Diagnostics.Stopwatch.GetTimestamp() - sweepStarted);
                 }
 
                 state.Swept = true;
@@ -1853,6 +1923,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public static long BdaSweepsSkipped;
     public static long BdaBoundedPreparations;
     public static long BdaTouches;
+    public static long BdaSweepTicks;
+    public static long BdaSweepWalkTicks;
+    public static long BdaSweepFlushTicks;
+    public static long BdaSweepUploads;
+    public static long BdaSweepUploadBytes;
+    public static long BdaJournalEntries;
 
     // With the command stream on its own thread, guest CPU writes reach the GPU at the stream's
     // order points (a submission, a label, a write or copy the stream performs); a device-address
@@ -1946,12 +2022,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferDirtySyncUpload);
+        var flushStarted = _inDeviceAddressSweep && RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         try
         {
             var copies = CollectionsMarshal.AsSpan(_sweepCopies);
             ulong total = 0;
             foreach (var upload in _sweepUploads)
                 total += upload.TotalSize;
+
+            if (_inDeviceAddressSweep)
+            {
+                Interlocked.Add(ref BdaSweepUploads, _sweepUploads.Count);
+                Interlocked.Add(ref BdaSweepUploadBytes, (long)total);
+            }
 
             var staging = total <= SweepStagingLimit ? _stageCapacity.Request(total) : null;
             if (staging is not null && staging.TryMap(total, out var baseOffset, 4) && StageSweep(staging, copies, baseOffset, total))
@@ -1982,6 +2065,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
         finally
         {
+            if (flushStarted != 0)
+            {
+                Interlocked.Add(ref BdaSweepFlushTicks, System.Diagnostics.Stopwatch.GetTimestamp() - flushStarted);
+            }
+
             _sweepUploads.Clear();
             _sweepCopies.Clear();
         }
@@ -2081,6 +2169,34 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _clearedRunsBuffer = null;
             _clearedRuns.End();
         }
+    }
+
+    // The blocks a journal batch touched, with their merged entry pages. Batches are small, so the
+    // linear scan stays cheaper than a dictionary and allocates nothing.
+    private const int JournalBatchEntries = 256;
+    private ulong[] _journalScratchBlocks = [];
+    private PageMask[] _journalScratchPages = [];
+    private int _journalScratchCount;
+
+    private int FindJournalScratchSlot(ulong block)
+    {
+        for (var slot = 0; slot < _journalScratchCount; slot++)
+        {
+            if (_journalScratchBlocks[slot] == block)
+            {
+                return slot;
+            }
+        }
+
+        if (_journalScratchCount == _journalScratchBlocks.Length)
+        {
+            Array.Resize(ref _journalScratchBlocks, Math.Max(8, _journalScratchCount * 2));
+            Array.Resize(ref _journalScratchPages, _journalScratchBlocks.Length);
+        }
+
+        _journalScratchBlocks[_journalScratchCount] = block;
+        _journalScratchPages[_journalScratchCount] = default;
+        return _journalScratchCount++;
     }
 
     private readonly record struct CleanSync(ulong Address, ulong Size, long Serial, long Epoch, ulong Tick);

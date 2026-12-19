@@ -1323,6 +1323,178 @@ public sealed class GuestPageTrackerTests : IDisposable
         Release(address, Page * 2);
     }
 
+    [NativePageProtectionFact]
+    public void TheJournalRecordsACpuWriteAndTheSweepConsumesItOnce()
+    {
+        var address = AllocateAligned(Region, Region);
+        _tracker.ForEachUploadRange(address, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        var anchor = _tracker.CpuDirtyJournalEnd;
+        var plan = GuestPageTracker.PlanSweep([new GuestSpan(address, Region)]);
+        Assert.NotNull(plan);
+        var coverage = new PageCoverage();
+        coverage.Set(address, Region, covered: true);
+
+        _tracker.MarkCpuDirtyPages(address + Page * 7, 8);
+        Assert.Equal(anchor + 1, _tracker.CpuDirtyJournalEnd);
+        Assert.True(_tracker.TryGetCpuDirtyJournalEntry(anchor, out var block, out var first, out var last));
+        Assert.Equal(address / Region, block);
+        Assert.Equal(7, first);
+        Assert.Equal(8, last);
+
+        var visited = new List<(ulong Address, ulong Size)>();
+        var entryPages = default(PageMask);
+        entryPages.SetRange(first, last);
+        _tracker.TakeJournalCpuDirtyPages(plan, coverage, block, entryPages, (runAddress, runSize) => visited.Add((runAddress, runSize)));
+        Assert.Equal([(address + Page * 7, Page)], visited);
+        Assert.False(_tracker.HasCpuDirtyPages(address + Page * 7, Page));
+
+        visited.Clear();
+        _tracker.TakeJournalCpuDirtyPages(plan, coverage, block, entryPages, (runAddress, runSize) => visited.Add((runAddress, runSize)));
+        Assert.Empty(visited);
+
+        _tracker.MarkCpuDirtyPages(address + Page * 7, 8);
+        Assert.True(_tracker.TryGetCpuDirtyJournalEntry(anchor + 1, out block, out first, out last));
+        Assert.Equal(7, first);
+        Assert.Equal(8, last);
+
+        _tracker.UntrackMemory(address, Region);
+        Release(address, Region);
+    }
+
+    [NativePageProtectionFact]
+    public void TheJournalSweepUploadsWhatTheFullWalkUploads()
+    {
+        var walkedAddress = AllocateAligned(Region, Region);
+        var journalAddress = AllocateAligned(Region, Region);
+        foreach (var address in new[] { walkedAddress, journalAddress })
+        {
+            _tracker.ForEachUploadRange(address, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        }
+
+        var plan = GuestPageTracker.PlanSweep([new GuestSpan(walkedAddress, Page * 64)]);
+        Assert.NotNull(plan);
+        var journalPlan = GuestPageTracker.PlanSweep([new GuestSpan(journalAddress, Page * 64)]);
+        Assert.NotNull(journalPlan);
+        var walkedCoverage = new PageCoverage();
+        walkedCoverage.Set(walkedAddress, Page * 32, covered: true);
+        walkedCoverage.Set(walkedAddress + Page * 40, Page * 32, covered: true);
+        var journalCoverage = new PageCoverage();
+        journalCoverage.Set(journalAddress, Page * 32, covered: true);
+        journalCoverage.Set(journalAddress + Page * 40, Page * 32, covered: true);
+
+        var anchor = _tracker.CpuDirtyJournalEnd;
+        foreach (var page in new ulong[] { 1, 5, 9, 33, 41, 50, 70 })
+        {
+            _tracker.MarkCpuDirtyPages(walkedAddress + Page * page, 8);
+            _tracker.MarkCpuDirtyPages(journalAddress + Page * page, 8);
+        }
+
+        var walked = new List<(ulong Address, ulong Size)>();
+        _tracker.ForEachCoveredCpuDirtyPageRun(plan, walkedCoverage, (runAddress, runSize) => walked.Add((runAddress - walkedAddress, runSize)));
+
+        var journalStart = anchor;
+        var journal = new List<(ulong Address, ulong Size)>();
+        var end = _tracker.CpuDirtyJournalEnd;
+        while (journalStart < end)
+        {
+            Assert.True(_tracker.TryGetCpuDirtyJournalEntry(journalStart, out var block, out var first, out var last));
+            var entryPages = default(PageMask);
+            entryPages.SetRange(first, last);
+            _tracker.TakeJournalCpuDirtyPages(journalPlan, journalCoverage, block, entryPages, (runAddress, runSize) => journal.Add((runAddress - journalAddress, runSize)));
+            journalStart++;
+        }
+
+        Assert.Equal(walked, journal);
+
+        Assert.True(_tracker.HasCpuDirtyPages(walkedAddress + Page * 33, Page));
+        Assert.True(_tracker.HasCpuDirtyPages(journalAddress + Page * 33, Page));
+
+        _tracker.UntrackMemory(walkedAddress, Region);
+        _tracker.UntrackMemory(journalAddress, Region);
+        Release(walkedAddress, Region);
+        Release(journalAddress, Region);
+    }
+
+    [NativePageProtectionFact]
+    public void ASweepLeavesExcludedPagesDirtyUntilTheyAreJournaledAgain()
+    {
+        var address = AllocateAligned(Region, Region);
+        _tracker.ForEachUploadRange(address, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        var plan = GuestPageTracker.PlanSweep([new GuestSpan(address, Page * 16)]);
+        Assert.NotNull(plan);
+        var coverage = new PageCoverage();
+        coverage.Set(address, Page * 16, covered: true);
+        var excluded = new PageCoverage();
+        excluded.Set(address + Page * 4, Page * 4, covered: true);
+
+        var anchor = _tracker.CpuDirtyJournalEnd;
+        _tracker.MarkCpuDirtyPages(address + Page * 2, 8);
+        _tracker.MarkCpuDirtyPages(address + Page * 5, 8);
+
+        // The full walk takes the covered page and leaves the excluded one dirty.
+        var visited = new List<(ulong Address, ulong Size)>();
+        _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (runAddress, runSize) => visited.Add((runAddress - address, runSize)),
+            exclude: excluded);
+        Assert.Equal([(Page * 2, Page)], visited);
+        Assert.False(_tracker.HasCpuDirtyPages(address + Page * 2, Page));
+        Assert.True(_tracker.HasCpuDirtyPages(address + Page * 5, Page));
+
+        // So does the journal sweep for the same transitions.
+        visited.Clear();
+        var end = _tracker.CpuDirtyJournalEnd;
+        for (var sequence = anchor; sequence < end; sequence++)
+        {
+            Assert.True(_tracker.TryGetCpuDirtyJournalEntry(sequence, out var block, out var first, out var last));
+            var entryPages = default(PageMask);
+            entryPages.SetRange(first, last);
+            _tracker.TakeJournalCpuDirtyPages(plan, coverage, block, entryPages,
+                (runAddress, runSize) => visited.Add((runAddress - address, runSize)), excluded);
+        }
+
+        Assert.Empty(visited);
+        Assert.True(_tracker.HasCpuDirtyPages(address + Page * 5, Page));
+
+        // Once the page leaves the exclusion, journaling it again puts it in front of the sweep.
+        excluded.Set(address + Page * 4, Page * 4, covered: false);
+        var again = _tracker.CpuDirtyJournalEnd;
+        _tracker.JournalCpuDirtyRange(address + Page * 4, Page * 4);
+        Assert.Equal(again + 1, _tracker.CpuDirtyJournalEnd);
+        Assert.True(_tracker.TryGetCpuDirtyJournalEntry(again, out var againBlock, out var againFirst, out var againLast));
+        Assert.Equal(5, againFirst);
+        Assert.Equal(6, againLast);
+        var againPages = default(PageMask);
+        againPages.SetRange(againFirst, againLast);
+        _tracker.TakeJournalCpuDirtyPages(plan, coverage, againBlock, againPages,
+            (runAddress, runSize) => visited.Add((runAddress - address, runSize)), excluded);
+        Assert.Equal([(Page * 5, Page)], visited);
+        Assert.False(_tracker.HasCpuDirtyPages(address + Page * 5, Page));
+
+        _tracker.UntrackMemory(address, Region);
+        Release(address, Region);
+    }
+
+    [NativePageProtectionFact]
+    public void TheJournalReportsAnOverwrittenEntrySoTheCallerFallsBack()
+    {
+        var address = Allocate(1);
+        _tracker.ForEachUploadRange(address, Page, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        var anchor = _tracker.CpuDirtyJournalEnd;
+
+        // One clean-to-dirty transition per round keeps one entry ahead of the anchor until the
+        // ring wraps past it.
+        for (var round = 0; round <= GuestPageTracker.JournalCapacity; round++)
+        {
+            _tracker.MarkCpuDirtyPages(address, 8);
+            _tracker.ForEachUploadRange(address, Page, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        }
+
+        Assert.True(_tracker.CpuDirtyJournalEnd - anchor > GuestPageTracker.JournalCapacity);
+        Assert.False(_tracker.TryGetCpuDirtyJournalEntry(anchor, out _, out _, out _));
+
+        _tracker.UntrackMemory(address, Page);
+        Release(address, Page);
+    }
+
     private static void NoRange(ulong address, ulong size)
     {
     }

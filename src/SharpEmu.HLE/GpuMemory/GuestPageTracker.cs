@@ -30,6 +30,134 @@ public sealed class GuestPageTracker
     private readonly object _regionGate = new();
     private readonly CpuDirtySummary _cpuDirtySummary = new();
 
+    // Ring of CPU-dirty transitions, one packed entry per clean-to-dirty page run: the incremental
+    // dirty set the device-address sweeps consume instead of re-probing every covered block. The
+    // stamp in the high bits lets a consumer detect an entry overwritten before it read it.
+    public const int JournalCapacity = 1 << 16;
+    private const int JournalSeqShift = 38;
+    private const long JournalSeqMask = (1L << 24) - 1;
+    private const long JournalBlockMask = (1L << 18) - 1;
+    private const long JournalPageMask = (1L << 10) - 1;
+    private readonly long[] _cpuDirtyJournal = new long[JournalCapacity];
+    private long _journalEnd;
+
+    // Called with the region's lock held: one entry per newly dirty page run.
+    internal void JournalCpuDirty(ulong block, int first, int last)
+    {
+        var sequence = Interlocked.Increment(ref _journalEnd) - 1;
+        _cpuDirtyJournal[sequence % JournalCapacity] =
+            (long)block | ((long)first << 18) | ((long)last << 28) | ((sequence & JournalSeqMask) << JournalSeqShift);
+    }
+
+    public long CpuDirtyJournalEnd => Volatile.Read(ref _journalEnd);
+
+    // Reads the transition recorded at `sequence`; false when it was overwritten before this read
+    // and the caller must run a full walk to catch the transitions it can no longer see.
+    public bool TryGetCpuDirtyJournalEntry(long sequence, out ulong block, out int first, out int last)
+    {
+        block = 0;
+        first = 0;
+        last = 0;
+        var end = Volatile.Read(ref _journalEnd);
+        if (sequence < 0 || sequence >= end || end - sequence > JournalCapacity)
+        {
+            return false;
+        }
+
+        var entry = Volatile.Read(ref _cpuDirtyJournal[sequence % JournalCapacity]);
+        if ((entry >> JournalSeqShift) != (sequence & JournalSeqMask))
+        {
+            return false;
+        }
+
+        block = (ulong)(entry & JournalBlockMask);
+        first = (int)((entry >> 18) & JournalPageMask);
+        last = (int)((entry >> 28) & JournalPageMask);
+        return true;
+    }
+
+    // Records the range's CPU-dirty pages in the journal again. A page a sweep excluded keeps a dirty bit
+    // whose transition the journal's consumers have already passed; once the page needs a sweep's upload
+    // again, this puts it back in front of them.
+    public void JournalCpuDirtyRange(ulong vaddr, ulong size)
+    {
+        var end = vaddr + size;
+        for (var address = vaddr; address < end;)
+        {
+            var block = address / BlockBytes;
+            var blockEnd = Math.Min(end, (block + 1) * BlockBytes);
+            if (Volatile.Read(ref _regions[block]) is { } region)
+            {
+                var range = default(PageMask);
+                range.SetRange((int)((address % BlockBytes) / TrackerLayout.PageBytes),
+                    (int)((blockEnd - 1) % BlockBytes / TrackerLayout.PageBytes) + 1);
+                using (region.Lock.Hold())
+                {
+                    foreach (var (first, last) in region.CpuDirtyPages(in range))
+                    {
+                        JournalCpuDirty(block, first, last);
+                    }
+                }
+            }
+
+            address = blockEnd;
+        }
+    }
+
+    // The pages of the block a sweep leaves alone: their CPU-dirty bits stay set for the consumers that
+    // still need an upload, instead of being taken by a sweep that has nothing to upload them to.
+    private static PageMask ExcludedPages(PageCoverage? exclude, ulong block) =>
+        exclude?.BlockAt(block) is { } excluded ? excluded.Pages : default;
+
+    // Takes the CPU-dirty pages of the recorded runs merged into `entryPages` that the plan's spans
+    // and the coverage's pages hold — the same candidates the full walk takes — and visits them as
+    // (address, size) runs. Merging a block's entries before the take keeps the walk's coalesced
+    // runs, protections and uploads. Pages `exclude` holds are neither taken nor visited.
+    public void TakeJournalCpuDirtyPages(SweepPlan plan, PageCoverage coverage, ulong block, in PageMask entryPages, Action<ulong, ulong> visit,
+        PageCoverage? exclude = null)
+    {
+        if (coverage.BlockAt(block) is not { } covered)
+        {
+            return;
+        }
+
+        var nextSpan = 0;
+        var candidates = entryPages & covered.Pages & SpanPages(plan.Spans, ref nextSpan, block) & ~ExcludedPages(exclude, block);
+        if (candidates.None)
+        {
+            return;
+        }
+
+        var region = Volatile.Read(ref _regions[block]);
+        if (region is null || region.CpuDirtyPages(in candidates).None)
+        {
+            return;
+        }
+
+        PageMask taken;
+        using (region.Lock.Hold())
+        {
+            taken = region.TakeCpuDirtyPages(in candidates);
+        }
+
+        try
+        {
+            foreach (var (runStart, runEnd) in taken)
+            {
+                visit(block * BlockBytes + (ulong)runStart * PageBytes, (ulong)(runEnd - runStart) * PageBytes);
+            }
+        }
+        catch
+        {
+            using (region.Lock.Hold())
+            {
+                region.ReturnCpuDirtyPages(in taken);
+            }
+
+            throw;
+        }
+    }
+
     private static readonly ThreadCounter SweepBlocks = new();
     private static readonly ThreadCounter SweepBlocksClean = new();
     private static readonly ThreadCounter SweepBlocksTaken = new();
@@ -858,7 +986,8 @@ public sealed class GuestPageTracker
         return new SweepPlan { Spans = copy, Blocks = blocks, FirstWord = firstWord };
     }
 
-    public void ForEachCoveredCpuDirtyPageRun(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited = null)
+    public void ForEachCoveredCpuDirtyPageRun(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited = null,
+        PageCoverage? exclude = null)
     {
         var nextSpan = 0;
         for (var offset = 0; offset < plan.Blocks.Length; offset++)
@@ -895,7 +1024,7 @@ public sealed class GuestPageTracker
                     }
                 }
 
-                var candidates = covered.Pages & SpanPages(plan.Spans, ref nextSpan, block);
+                var candidates = covered.Pages & SpanPages(plan.Spans, ref nextSpan, block) & ~ExcludedPages(exclude, block);
                 if (region is not null && region.CpuDirtyPages(in candidates).None)
                 {
                     continue;

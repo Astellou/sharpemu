@@ -137,6 +137,20 @@ an optimization only after it has the same observable results as the generic pat
 Measure separately: number of pages visited, bytes uploaded, page-table writes, residency changes, CPU preparation
 time, shader translation time, replay rate, GPU waits and total frame time. A lower CPU phase time alone is not a win.
 
+Status (measured in GTA VI, 4 profiled runs, `SHARPEMU_PROFILE_RENDER=1`): the epoch-driven sweep reached 7.2-7.3 s per
+30 s window late in the run (~24% of wall time, at 2.8 fps), of which the covered-block walk is ~89% and the staged
+flush ~11%. ~25k sweeps per window re-probe ~85-276 covered blocks each; 80% of the probes hold dirty pages that
+another buffer owns. The tracker therefore records every clean-to-dirty page run in a journal
+(`GuestPageTracker.JournalCpuDirty`, fed from the same transitions that maintain the block summary) and a sweep whose
+registered set is unchanged consumes exactly the transitions recorded since its last sweep, merging them per block in
+bounded batches (`TakeJournalCpuDirtyPages`, the same candidates the full walk takes, one flush per batch). An
+overwritten entry, a first sweep or a registration change falls back to the full walk, so a coverage change that grows
+over pages dirtied before the anchor still uploads. Measured at equal report windows (~13.5 min): sweep time 5.9-6.1 s
+per window while the game advances faster (3.2 fps, +14%, ~1.25M consumed transitions and ~29 GB staged per window
+versus ~0.6M and ~19-21 GB for the baseline), 4.8 us per consumed transition versus 8.6 us for the full walk; 0 device
+lost and 0 slice failure in every run. Tests: `TheJournalRecordsACpuWriteAndTheSweepConsumesItOnce`,
+`TheJournalSweepUploadsWhatTheFullWalkUploads`, `TheJournalReportsAnOverwrittenEntrySoTheCallerFallsBack`.
+
 ### Phase 5: policy promotion
 
 Enable each migrated access class only after native PS5 and GnmMode paths have been verified where they share the
