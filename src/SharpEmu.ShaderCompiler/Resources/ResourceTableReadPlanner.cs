@@ -136,19 +136,35 @@ public sealed class ResourceTableReadPlanner
             memory.Offset > DeviceAddressRangePlanner.MaxRangeBytes - sizeof(uint) ||
             read.Operands[0] is not { Kind: ScalarValueKind.AddressHandle, Operands.Length: 2 } handle)
             return false;
-        // A pointer loaded from memory would reintroduce host reads to plan residency. Admit only an address
-        // computed entirely from immutable dispatch inputs; no first-lane, loop, memory, or descriptor chain.
-        bool MemoryFree(ScalarValue value, HashSet<ScalarValue> visiting)
+        // Admit an address computed from immutable dispatch inputs, or from pointers the shader loads at constant
+        // offsets of such addresses: the shader reads the pointer too, and the host reads only the pointer to plan
+        // the residency of the bytes it points at. No first-lane, loop or descriptor chain.
+        bool Invariant(ScalarValue value, HashSet<ScalarValue> visiting, int pointerDepth)
         {
             if (value.IsConstant || value.Kind is ScalarValueKind.UserData or ScalarValueKind.ShaderBase) return true;
-            if (value.Kind != ScalarValueKind.Operation || !RuntimeValueValidator.IsUniformOperation(value.Operation) ||
-                !visiting.Add(value)) return false;
-            var valid = value.Operands.All(operand => MemoryFree(operand, visiting));
+            if (!visiting.Add(value)) return false;
+            bool valid;
+            if (value.Kind == ScalarValueKind.ScalarAddressWord)
+            {
+                valid = pointerDepth < MaxPointerDepth && IsRawRead(value) && value.Operands[1].IsConstant &&
+                    value.MemoryIndex < _graph.Memory.Count && _graph.Memory[value.MemoryIndex] is
+                    { Kind: MemoryResourceKind.ScalarAddress, Access: MemoryAccess.Read } &&
+                    value.Operands[0] is { Kind: ScalarValueKind.AddressHandle, Operands.Length: 2 } pointer &&
+                    pointer.Operands.All(operand => Invariant(operand, visiting, pointerDepth + 1));
+            }
+            else
+            {
+                valid = value.Kind == ScalarValueKind.Operation && RuntimeValueValidator.IsUniformOperation(value.Operation) &&
+                    value.Operands.All(operand => Invariant(operand, visiting, pointerDepth));
+            }
+
             visiting.Remove(value);
             return valid;
         }
-        return handle.Operands.All(value => MemoryFree(value, []));
+        return handle.Operands.All(value => Invariant(value, [], 0));
     }
+
+    private const int MaxPointerDepth = 2;
 
     private void Fail(uint pc, string message) =>
         throw new ResourcePlanException(

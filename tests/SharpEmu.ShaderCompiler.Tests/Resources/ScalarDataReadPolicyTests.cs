@@ -78,13 +78,39 @@ public sealed class ScalarDataReadPolicyTests
     }
 
     [Fact]
-    public void MemoryDependentPointersStillUseTheHostPlan()
+    public void DataBehindALoadedPointerIsReadOnTheDevice()
     {
         var program = Program(ScalarLoad(0, 0, 4, 2), ScalarLoad(8, 4, 16),
             Vop1(16, "VMovB32", 0, Gen5Operand.Scalar(16)), EndProgram(20));
+        Assert.Equal(3, Plan(program, false).TableReads.Count);
         var plan = Plan(program, true);
-        Assert.Equal(3, plan.TableReads.Count);
-        Assert.Empty(plan.DeviceAddressRanges);
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        Assert.All(plan.TableReads, read => Assert.Equal(0u, plan.Memory[read.Value.MemoryIndex].Pc));
+
+        // The host reads the pointer to plan the residency of the bytes it points at, never those bytes.
+        static bool ReadPointer(ulong address, out uint value)
+        {
+            value = address switch
+            {
+                0x1000 => 0x2000,
+                0x1004 => 0,
+                _ => throw new InvalidOperationException($"Host read at {address:X}"),
+            };
+            return true;
+        }
+
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], ReadPointer, ReadPointer),
+            ref snapshot, ref specialization));
+        Assert.Contains(snapshot.DeviceAddressRanges, range => range is { Base: 0x2000, Size: 4, Planned: true, Written: false });
+
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false, 0);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
     [Fact]
