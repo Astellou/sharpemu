@@ -85,6 +85,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 pending = pending.Where(item => !completed.Contains(item.Identity)).ToList();
             }
 
+            // The progress view counts the items this build already prewarmed as done, so a resumed prewarm shows them.
+            Interlocked.Add(ref _shaderPrewarmGraphicsTotal, recorded);
+            Interlocked.Add(ref _shaderPrewarmGraphicsDone, recorded - pending.Count);
             if (pending.Count == 0)
             {
                 if (recorded != 0)
@@ -99,7 +102,6 @@ internal static unsafe partial class VulkanVideoPresenter
             var work = new ConcurrentQueue<GraphicsPrewarmItem>(pending);
             var workerCount = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
             var started = Stopwatch.GetTimestamp();
-            Interlocked.Add(ref _shaderPrewarmGraphicsTotal, pending.Count);
             Interlocked.Add(ref _shaderPrewarmWorkers, workerCount);
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Graphics prewarm started: pixel={pending.Count(static item => item is PixelPrewarmItem)} " +
