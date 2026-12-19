@@ -136,6 +136,16 @@ Move eligible raw/scalar reads, then writes and atomics, to the device-address r
 resource-materialization tests, page-table residency tests and dispatch hazard tests. Typed/format-sensitive accesses
 remain on the descriptor path until their Vulkan semantics are represented exactly.
 
+Status: with `SHARPEMU_GPU_BUFFER_DESCRIPTORS=1`, raw `BufferStoreDword*` stores and raw `BufferAtomic*` atomics whose
+V# is loaded from memory now take the device route like the reads before them (`DeviceBufferDescriptorPolicy.Eligible`,
+cache identity bumped so recompiled programs pick the change). The device descriptor lowering already emitted the
+store (`StoreDeviceBufferWord`), the atomic (`TryEmitDeviceDescriptorBufferAtomic`) and the write-scan mark
+(`MarkDeviceAddressWrite`), so the Phase 2 publication covers their bytes. Bound checks use the descriptor's size, as
+the hardware's record count does. Plan-level tests pin the routing (`ARawStoreThroughADeviceDescriptorStaysOnTheDevice`,
+`ARawAtomicThroughADeviceDescriptorStaysOnTheDevice`); end-to-end shader tests prove a store and an atomic through a
+loaded V# land in guest memory through the page table, mark the page GPU-written and fault nothing
+(`TableDescriptorStoreOnTheDevice_WritesGuestMemory`, `TableDescriptorAtomicOnTheDevice_UpdatesGuestMemory`).
+
 ### Phase 4: incremental preparation
 
 Replace the full sweep for stages with unknown indirect reads by an incremental dirty-page upload set. It must be

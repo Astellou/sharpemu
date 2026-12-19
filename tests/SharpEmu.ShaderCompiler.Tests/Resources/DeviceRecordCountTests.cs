@@ -24,7 +24,7 @@ public sealed class DeviceRecordCountTests
     private static ShaderResourcePlan Plan(Gen5ShaderProgram program, bool enabled = true)
     {
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 4,
-            deviceRecordCounts: enabled);
+            deviceRecordCounts: enabled, bufferDescriptorsOnDevice: false);
         if (plan.DeviceRecordCounts is { } counts) counts.QueueProof = action => { action(); return true; };
         return plan;
     }

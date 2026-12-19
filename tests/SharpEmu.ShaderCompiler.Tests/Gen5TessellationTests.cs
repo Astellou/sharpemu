@@ -48,7 +48,8 @@ public sealed class Gen5TessellationTests
         data[1] = (uint)(frontTable >> 32);
         data[frontCount] = (uint)backTable;
         data[frontCount + 1] = (uint)(backTable >> 32);
-        var plan = ShaderResourcePlan.Extract(lowered, ShaderStage.Compute, Hash, 8, (uint)data.Length, waveSize: 64);
+        var plan = ShaderResourcePlan.Extract(lowered, ShaderStage.Compute, Hash, 8, (uint)data.Length, waveSize: 64,
+            bufferDescriptorsOnDevice: false);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(data, memory.Read), ref snapshot, ref specialization));

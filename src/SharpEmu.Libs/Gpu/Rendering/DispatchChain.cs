@@ -220,7 +220,7 @@ internal sealed class DispatchChain
         // Runtime callees and heap accesses can touch resources outside the snapshot below.
         // Keep their barriers until the chain can account for that complete access set.
         if (program.CallRecordCallees.Count != 0 || program.Bindings is { UsesBindlessHeap: true } ||
-            stage.CallRecordRanges is { Length: > 0 })
+            stage.CallRecordRanges is { Length: > 0 } || program.UsesRuntimeBufferDescriptors)
         {
             _recordConservative = true;
             _recordUnknownAccesses = true;

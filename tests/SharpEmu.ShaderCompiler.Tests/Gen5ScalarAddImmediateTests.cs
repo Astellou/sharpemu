@@ -94,7 +94,8 @@ public sealed class Gen5ScalarAddImmediateTests
         var program = Program(
             Sop1(0, "SBrevB64", 10, Operand(0x04000000)),
             ScalarLoad(8, 10, 16, 4), BufferLoad(16, 16), EndProgram(24));
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 8, 2, waveSize: 64);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 8, 2, waveSize: 64,
+            bufferDescriptorsOnDevice: false);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(new uint[2], memory.Read), ref snapshot, ref specialization));

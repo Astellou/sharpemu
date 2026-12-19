@@ -331,7 +331,8 @@ public sealed class ResourceMaterializationCacheTests
             ScalarBufferLoad(56, 16, destination: 0, count: 8, dynamicOffsetRegister: 106),
             Image(64, "ImageSample", 0, 24),
             EndProgram(72));
-        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 9, bindlessHeap: true, scalarDataOnDevice: true);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 9, bindlessHeap: true, scalarDataOnDevice: true,
+            bufferDescriptorsOnDevice: false);
         Assert.Single(plan.HeapRecordSources);
         var memory = new TestWordMemory { Base = 0x10000, Words = new uint[0x4000] };
         var cache = new ResourceMaterializationCache();

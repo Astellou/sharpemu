@@ -1801,6 +1801,20 @@ internal sealed partial class ShaderProgramCache
             default:
                 StageStaticKey.Build(options.ComputeInfo ?? throw new ArgumentException("The compute lookup has no compute input info."), state);
                 if (ScalarDataReadPolicy.Enabled) state.Add(ScalarDataReadPolicy.CacheIdentity);
+                if (DeviceBufferDescriptorPolicy.Enabled)
+                {
+                    state.Add(DeviceBufferDescriptorPolicy.CacheIdentity);
+                    if (DeviceBufferDescriptorPolicy.HashFilter is { Mask: not 0 } filter)
+                    {
+                        state.Add((uint)filter.Mask);
+                        state.Add((uint)(filter.Mask >> 32));
+                        state.Add((uint)filter.Value);
+                        state.Add((uint)(filter.Value >> 32));
+                    }
+
+                    if (DeviceBufferDescriptorPolicy.AccessFilter.Length != 0)
+                        state.Add(DeviceBufferDescriptorPolicy.AccessFilter == "read" ? 0x52454144u : 0x57524954u);
+                }
                 if (DeviceRecordCountPlan.Enabled && options.DeviceRecordCounts) state.Add(DeviceRecordCountPlan.CacheIdentity);
                 break;
         }
@@ -2769,6 +2783,8 @@ internal sealed partial class ShaderProgramCache
             LocalSizeZ = Math.Max(info.ThreadsZ, 1),
         };
 
+    // Throws PrewarmPolicyMismatchException for a record planned under the other buffer descriptor policy, which the
+    // caller skips without retiring it.
     internal static bool TryCompilePrewarm(ComputePrewarmRecord record, ShaderCodeCapture code, IGuestGpuBackend compiler,
         bool sharedInt64Atomics, bool execGuardElision, bool signedZeroInfNanPreserve, out IGuestCompiledShader? compiled,
         out BindingLayout? layout, out string error, bool hostWave64Supported = false, bool hostComputeSubgroup32 = false,
@@ -2817,18 +2833,42 @@ internal sealed partial class ShaderProgramCache
             }
             if (program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"))
                 throw new InvalidOperationException("The prewarm program has unresolved shader calls.");
-            var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, record.Hash, record.UserDataBase, record.UserDataCount,
-                waveSize: record.Info.WaveSize, bindlessNullDescriptors: BindlessNullDescriptors, bindlessHeap: bindlessHeap,
-                // Match LinkProgram's extraction policy; linked plans currently do not use stable image tables.
-                stableImageLimits: linked is null ? stableImageLimits : default,
-                callRecords: linked?.RuntimeRecords ?? false, callMarks: linked?.CallMarks ?? false,
-                deviceRecordCounts: record.DeviceRecordCounts,
-                normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
-                normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
-                imageNormalizationVersion: frontend?.ImageNormalizationVersion,
-                preferHeapRecords: record.PreferHeapRecords);
+            ShaderResourcePlan PlanRecord(bool? bufferDescriptorsOnDevice) =>
+                ShaderResourcePlan.Extract(program, ShaderStage.Compute, record.Hash, record.UserDataBase, record.UserDataCount,
+                    waveSize: record.Info.WaveSize, bindlessNullDescriptors: BindlessNullDescriptors, bindlessHeap: bindlessHeap,
+                    // Match LinkProgram's extraction policy; linked plans currently do not use stable image tables.
+                    stableImageLimits: linked is null ? stableImageLimits : default,
+                    callRecords: linked?.RuntimeRecords ?? false, callMarks: linked?.CallMarks ?? false,
+                    deviceRecordCounts: record.DeviceRecordCounts,
+                    normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                    normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
+                    imageNormalizationVersion: frontend?.ImageNormalizationVersion,
+                    preferHeapRecords: record.PreferHeapRecords,
+                    bufferDescriptorsOnDevice: bufferDescriptorsOnDevice);
+            var plan = PlanRecord(null);
+            var recorded = record.Specialization;
+            // The list keeps no buffer descriptor policy (an older reader would stop at a record it cannot read): a
+            // record's base buffer count tells under which plan its session recorded it.
+            if (recorded.BaseBufferCount != plan.Info.Buffers.Count)
+            {
+                if (DeviceBufferDescriptorPolicy.Enabled && plan.DeviceDescriptorAccesses.Count != 0)
+                {
+                    recorded = DeviceBufferDescriptorPolicy.Project(PlanRecord(false), plan, recorded, out var reason) ??
+                        throw new PrewarmPolicyMismatchException(
+                            $"the record's host-read buffers do not map onto the device descriptor plan: hash=0x{record.Hash:X16} " +
+                            $"device_plan_buffers={plan.Info.Buffers.Count} {reason}");
+                }
+                else if (!DeviceBufferDescriptorPolicy.Enabled &&
+                         PlanRecord(true) is { DeviceDescriptorAccesses.Count: not 0 } devicePlan &&
+                         devicePlan.Info.Buffers.Count == recorded.BaseBufferCount)
+                {
+                    throw new PrewarmPolicyMismatchException(
+                        $"the record was planned with device buffer descriptors: hash=0x{record.Hash:X16}");
+                }
+            }
+
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
-            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
+            var specialization = ResourceMaterializer.CanonicalPrewarm(plan, recorded);
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
@@ -2865,7 +2905,7 @@ internal sealed partial class ShaderProgramCache
                     TranslationDiskCache.Key(key, record.UserDataBase, specialization, record.PushDataCursor, request),
                     out compiled, out error) && compiled is not null;
         }
-        catch (Exception exception)
+        catch (Exception exception) when (exception is not PrewarmPolicyMismatchException)
         {
             error = exception.Message;
             return false;
@@ -3220,6 +3260,7 @@ internal sealed partial class ShaderProgramCache
             InstanceOffsetScalarRegister = entry.EmbeddedFetch?.InstanceOffsetScalarRegister ?? ShaderProgramInfo.NoScalarRegister,
             UsesDeviceAddresses = info.UsesDeviceAddresses,
             WritesDeviceAddresses = info.WritesDeviceAddresses,
+            UsesRuntimeBufferDescriptors = entry.Plan.Memory.Entries.Any(static memory => memory.DeviceDescriptor),
             DeviceAddressReadsBounded = entry.Plan.DeviceAddressReadsBounded,
             DeviceAddressReadsWindowed = entry.Plan.DeviceAddressReadsWindowed,
             DeviceAddressWindowBytes = entry.Plan.DeviceAddressWindowBytes,
@@ -3338,3 +3379,7 @@ internal static class CompiledShaderDump
         }
     }
 }
+
+// A prewarm record its session planned under the other buffer descriptor policy (DeviceBufferDescriptorPolicy) that
+// this session cannot plan as recorded. The record stays in the list for a session of its own policy.
+internal sealed class PrewarmPolicyMismatchException(string message) : Exception(message);

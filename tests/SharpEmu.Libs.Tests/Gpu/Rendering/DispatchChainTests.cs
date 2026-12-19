@@ -271,7 +271,27 @@ public sealed class DispatchChainTests : IDisposable
         DispatchWithHiddenAccesses(Stage(caller, [BufferDescriptor(BufferB, 4, 16)]), heapFirst);
     }
 
-    private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RuntimeBufferDescriptorAccessesKeepTheBarrierOnEitherSideOfTheChain(bool descriptorFirst)
+    {
+        // The V# table itself has a planned device-address range, but the buffer named by its runtime words does not.
+        // A prior writer of that buffer must therefore never share a chain with this dispatch.
+        var descriptorReader = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute,
+            UsesDeviceAddresses = true,
+            UsesRuntimeBufferDescriptors = true,
+        };
+        var hidden = new ShaderStageResources(descriptorReader, new ResourceSnapshot
+        {
+            DeviceAddressRanges = [new(1, BufferB, 64, true, false)],
+        });
+        DispatchWithHiddenAccesses(hidden, descriptorFirst, descriptorFirst ? 1 : 2);
+    }
+
+    private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst, int barriers = 2)
     {
         var ordinary = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [BufferDescriptor(BufferA, 4, 16)]);
         _pipelines.Compute = ComputeProgram(hiddenFirst ? hidden : ordinary);
@@ -279,7 +299,7 @@ public sealed class DispatchChainTests : IDisposable
         _pipelines.Compute = ComputeProgram(hiddenFirst ? ordinary : hidden);
         _executor.Dispatch(2, Banks(), 1, 1, 1, 0x41);
 
-        Assert.Equal(2, HazardBarriers);
+        Assert.Equal(barriers, HazardBarriers);
     }
 
     [Fact]

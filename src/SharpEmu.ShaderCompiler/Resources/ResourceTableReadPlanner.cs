@@ -14,6 +14,7 @@ public sealed class ResourceTableReadPlanner
     private readonly ShaderStage _stage;
     private readonly ulong _hash;
     private readonly bool _scalarDataOnDevice;
+    private readonly bool _bufferDescriptorsOnDevice;
     private readonly DeviceRecordCountPlan? _deviceRecordCounts;
     private readonly List<ResourceTableRead> _reads = [];
     private readonly List<ScalarValue> _dynamicReads = [];
@@ -24,28 +25,33 @@ public sealed class ResourceTableReadPlanner
     private readonly List<ScalarValue> _visiting = [];
     private readonly HashSet<ScalarValue> _visited = [];
     private readonly Dictionary<ScalarValue, ScalarValue> _replacements = [];
+    private readonly HashSet<int> _deviceDescriptorAccesses = [];
+    private readonly HashSet<ScalarValue> _deviceDescriptorWords = [];
 
     private ResourceTableReadPlanner(ScalarValueGraph graph, ShaderStage stage, ulong hash, bool scalarDataOnDevice,
-        DeviceRecordCountPlan? deviceRecordCounts)
+        bool bufferDescriptorsOnDevice, DeviceRecordCountPlan? deviceRecordCounts)
     {
         _graph = graph;
         _stage = stage;
         _hash = hash;
         _deviceRecordCounts = deviceRecordCounts;
-        _scalarDataOnDevice = scalarDataOnDevice && stage == ShaderStage.Compute && graph.CallArgumentRegisters == 0 &&
+        var plainCompute = stage == ShaderStage.Compute && graph.CallArgumentRegisters == 0 &&
             !Gen5ShaderCallLinker.IsLinked(graph.Program) &&
             !graph.Program.Instructions.Any(instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64");
+        _scalarDataOnDevice = scalarDataOnDevice && plainCompute;
+        _bufferDescriptorsOnDevice = bufferDescriptorsOnDevice && plainCompute && DeviceBufferDescriptorPolicy.AppliesTo(hash);
     }
 
     public sealed record Result(
         IReadOnlyList<ResourceTableRead> Reads,
         IReadOnlyList<ScalarValue> DynamicReads,
         IReadOnlyDictionary<ScalarValue, ScalarValue> Replacements,
-        IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex);
+        IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex,
+        IReadOnlySet<int> DeviceDescriptorAccesses);
 
     public static Result Plan(ScalarValueGraph graph, ShaderStage stage, ulong hash, bool scalarDataOnDevice = false,
-        DeviceRecordCountPlan? deviceRecordCounts = null) =>
-        new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, deviceRecordCounts).Run();
+        DeviceRecordCountPlan? deviceRecordCounts = null, bool bufferDescriptorsOnDevice = false) =>
+        new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, bufferDescriptorsOnDevice, deviceRecordCounts).Run();
 
     private Result Run()
     {
@@ -64,8 +70,20 @@ public sealed class ResourceTableReadPlanner
             }
         }
 
-        foreach (var access in _graph.Accesses)
+        for (var accessIndex = 0; accessIndex < _graph.Accesses.Length; accessIndex++)
         {
+            var access = _graph.Accesses[accessIndex];
+            // A compute buffer read's V# loaded from memory stays in the shader (DeviceBufferDescriptorPolicy): the
+            // tracker gives the access the runtime-descriptor lowering, so the host reads none of its words unless
+            // another consumer flattens them.
+            if (_bufferDescriptorsOnDevice && access?.Handle is { } deviceHandle && accessIndex < _graph.Memory.Count &&
+                DeviceBufferDescriptorPolicy.Eligible(_graph.Memory[accessIndex]) && IsTableDescriptor(deviceHandle))
+            {
+                _deviceDescriptorAccesses.Add(accessIndex);
+                foreach (var word in deviceHandle.Operands) _deviceDescriptorWords.Add(word);
+                continue;
+            }
+
             if (access?.Handle is { } handle)
             {
                 for (var component = 0; component < handle.Operands.Length; component++)
@@ -95,12 +113,21 @@ public sealed class ResourceTableReadPlanner
                 // Leave data-only reads in the shader. The existing scalar-address lowering and bounded
                 // DeviceAddressRangePlanner path own residency and producer visibility for these exact bytes.
                 if (hostValues is not null && CanReadOnDevice(read, hostValues)) continue;
+                // The shader reads a device descriptor's words itself; flattening them would bind it on the host.
+                if (_deviceDescriptorWords.Contains(read)) continue;
                 Collect(read, _graph.Memory[read.MemoryIndex].Pc);
             }
         }
 
         PatchReads();
-        return new Result(_reads, _dynamicReads, _replacements, _flattenedSlotByMemoryIndex);
+        if (_deviceDescriptorAccesses.Count != 0)
+        {
+            DeviceBufferDescriptorPolicy.Report(_hash, _deviceDescriptorAccesses.Count,
+                _deviceDescriptorAccesses.Count(index => _graph.Memory[index].Access == MemoryAccess.Write),
+                _deviceDescriptorAccesses.Count(index => _graph.Memory[index].Access == MemoryAccess.Atomic));
+        }
+
+        return new Result(_reads, _dynamicReads, _replacements, _flattenedSlotByMemoryIndex, _deviceDescriptorAccesses);
     }
 
     private HashSet<ScalarValue> HostConsumerValues()
@@ -165,6 +192,24 @@ public sealed class ResourceTableReadPlanner
     }
 
     private const int MaxPointerDepth = 2;
+
+    // A V# whose words are constants, user data, or reads at fixed offsets of addresses the host could flatten, and at
+    // least one such read: the descriptor an ordinary host plan would read and bind. Candidate tables, dynamic indices and
+    // computed words keep their own planning.
+    private bool IsTableDescriptor(ScalarValue handle)
+    {
+        if (handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 }) return false;
+        var reads = 0;
+        var validator = new RuntimeValueValidator(_graph, _graph.UserDataBase, _graph.UserDataCount, 0);
+        foreach (var word in handle.Operands)
+        {
+            if (word.IsConstant || word.Kind == ScalarValueKind.UserData) continue;
+            if (!IsRawRead(word) || !word.Operands[1].IsConstant || !validator.Validate(word)) return false;
+            reads++;
+        }
+
+        return reads != 0;
+    }
 
     private void Fail(uint pc, string message) =>
         throw new ResourcePlanException(

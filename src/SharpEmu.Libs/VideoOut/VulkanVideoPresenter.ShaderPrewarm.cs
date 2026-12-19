@@ -37,6 +37,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private int _shaderPrewarmFailed;
         private int _shaderPrewarmRuntimeHits;
         private int _shaderPrewarmDroppedLinked;
+        // Records planned under the other buffer descriptor policy (PrewarmPolicyMismatchException), kept in the list.
+        private int _shaderPrewarmOtherPolicy;
         // The background lane of the recorded linked permutations (StartLinkedPrewarm); teardown joins it.
         private Thread? _linkedPrewarmThread;
         // The splash's warm-up view: the items each kind has done and holds, every lane's threads, and the start.
@@ -493,9 +495,15 @@ internal static unsafe partial class VulkanVideoPresenter
             bool execGuardElision,
             LinkedCompileAdmission.Source source)
         {
-            if (!ShaderProgramCache.TryCompilePrewarm(
+            bool translated;
+            IGuestCompiledShader? compiled;
+            BindingLayout? layout;
+            string error;
+            try
+            {
+                translated = ShaderProgramCache.TryCompilePrewarm(
                     record, code, compiler, sharedInt64Atomics, execGuardElision,
-                    _supportsShaderSignedZeroInfNanPreserveFloat32, out var compiled, out var layout, out var error,
+                    _supportsShaderSignedZeroInfNanPreserveFloat32, out compiled, out layout, out error,
                     hostWave64Supported: ((IShaderPipelineHost)this).ComputeWave64SubgroupNative,
                     hostComputeSubgroup32: ((IShaderPipelineHost)this).ComputeRunsOn32LaneSubgroups(record.Info),
                     maxComputeSharedMemoryBytes: ((IShaderPipelineHost)this).MaxComputeSharedMemoryBytes,
@@ -511,7 +519,19 @@ internal static unsafe partial class VulkanVideoPresenter
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     bufferWriteMarks: ((IShaderPipelineHost)this).BufferWriteMarks,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
-                    frontendOf: Agc.AgcExports.ShaderFrontendForDomain))
+                    frontendOf: Agc.AgcExports.ShaderFrontendForDomain);
+            }
+            catch (PrewarmPolicyMismatchException exception)
+            {
+                if (Interlocked.Increment(ref _shaderPrewarmOtherPolicy) <= MaxLoggedPrewarmFailures)
+                {
+                    Console.Error.WriteLine(
+                        $"[LOADER][INFO] Shader prewarm kept a record of the other buffer descriptor policy: {exception.Message}");
+                }
+                return false;
+            }
+
+            if (!translated)
             {
                 NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
                 RetirePrewarmRecord(ShaderPrewarmList.Identity(record));
@@ -910,7 +930,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (Volatile.Read(ref _shaderPrewarmFailed) == 0)
+            if (Volatile.Read(ref _shaderPrewarmFailed) == 0 && Volatile.Read(ref _shaderPrewarmOtherPolicy) == 0)
             {
                 Volatile.Write(ref _shaderPrewarmCompletion, new(list.StampPath, stamp));
             }
@@ -920,6 +940,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Shader prewarm done: compiled={Volatile.Read(ref _shaderPrewarmCompiled)} " +
                 $"failed={Volatile.Read(ref _shaderPrewarmFailed)} dropped_linked={Volatile.Read(ref _shaderPrewarmDroppedLinked)} " +
+                $"other_buffer_descriptor_policy={Volatile.Read(ref _shaderPrewarmOtherPolicy)} " +
                 $"ms={Stopwatch.GetElapsedTime(started).TotalMilliseconds:F0} " +
                 $"runtime_compute_modules={runtime.Count} matched={matched} " +
                 $"translations_loaded={TranslationDiskCache.Loads} translations_missed={TranslationDiskCache.Misses} " +

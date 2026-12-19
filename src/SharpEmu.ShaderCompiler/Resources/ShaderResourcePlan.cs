@@ -52,6 +52,8 @@ public sealed partial class ShaderResourcePlan
     public IReadOnlyList<uint> ResourceBranchWrites { get; private set; } = [];
     public IReadOnlyList<ResourceTableRead> TableReads { get; private set; } = [];
     public IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex { get; private set; } = new Dictionary<int, uint>();
+    // Compute buffer reads whose V# the shader reads from guest memory itself (DeviceBufferDescriptorPolicy).
+    public IReadOnlySet<int> DeviceDescriptorAccesses { get; private set; } = new HashSet<int>();
     public IReadOnlyList<ScalarValue> DynamicReads { get; private set; } = [];
     public IReadOnlyList<byte> CleanFlatSlots { get; private set; } = [];
     public IReadOnlyList<IndirectImageAccess> IndirectImages { get; private set; } = [];
@@ -250,7 +252,8 @@ public sealed partial class ShaderResourcePlan
         int dynamicUserData = -1, BufferDescriptorNormalizer? normalizeBufferDescriptor = null,
         ImageDescriptorNormalizer? normalizeImageDescriptor = null, Func<long>? imageNormalizationVersion = null,
         StableImageDescriptorLimits stableImageLimits = default, bool? scalarDataOnDevice = null,
-        bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false)
+        bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false,
+        bool? bufferDescriptorsOnDevice = null)
     {
         // Mesh system inputs are not uniform user data, even when a GS pointer occupies s0:s1.
         var graph = ScalarGraphDiskCache.Build(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize,
@@ -262,7 +265,8 @@ public sealed partial class ShaderResourcePlan
             ImageNormalizationVersion = imageNormalizationVersion,
         };
         plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? DeviceRecordCountPlan.Create(graph, stage) : null;
-        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
+        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts,
+            bufferDescriptorsOnDevice ?? DeviceBufferDescriptorPolicy.Enabled);
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
         ScalarValue RewriteRead(ScalarValue read)
@@ -277,6 +281,7 @@ public sealed partial class ShaderResourcePlan
 
         plan.TableReads = reads.Reads.Select(read => new ResourceTableRead(RewriteRead(read.Value), read.FlatOffset)).ToList();
         plan.FlattenedSlotByMemoryIndex = reads.FlattenedSlotByMemoryIndex;
+        plan.DeviceDescriptorAccesses = reads.DeviceDescriptorAccesses;
         plan.DynamicReads = reads.DynamicReads.Select(RewriteRead).ToList();
         plan.Accesses = new MemoryAccessBinding?[graph.Accesses.Length];
         for (var index = 0; index < graph.Accesses.Length; index++)

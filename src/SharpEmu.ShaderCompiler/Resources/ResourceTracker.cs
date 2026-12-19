@@ -1202,6 +1202,21 @@ public sealed partial class ResourceTracker
         }
     }
 
+    private static bool HasUnflattenedScalarRead(ScalarValue value)
+    {
+        var pending = new Stack<ScalarValue>();
+        var visited = new HashSet<ScalarValue>();
+        pending.Push(value);
+        while (pending.TryPop(out var current))
+        {
+            if (!visited.Add(current)) continue;
+            if (current.Kind is ScalarValueKind.ScalarBufferWord or ScalarValueKind.ScalarAddressWord) return true;
+            foreach (var operand in current.Operands) pending.Push(operand);
+        }
+
+        return false;
+    }
+
     private void Collect(int index)
     {
         var memory = _plan.Memory[index];
@@ -1261,6 +1276,18 @@ public sealed partial class ResourceTracker
                 HasIndirectPcTransferBefore(memory.Pc))
             {
                 memory.PlanningOnly = true;
+                return;
+            }
+
+            // The read planner left this compute buffer read's V# loads in the shader (DeviceBufferDescriptorPolicy):
+            // the shader reads its descriptor and then the buffer through the device-address page table, with the
+            // V#'s format, stride and swizzle, as for any other V# loaded from memory when the program runs.
+            if (_plan.DeviceDescriptorAccesses.Contains(index) &&
+                access.Handle is { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } deviceHandle &&
+                deviceHandle.Operands.Any(HasUnflattenedScalarRead))
+            {
+                memory.DeviceDescriptor = true;
+                NoteDeviceAddresses(memory);
                 return;
             }
 

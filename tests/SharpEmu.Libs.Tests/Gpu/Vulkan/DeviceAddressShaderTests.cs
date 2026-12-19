@@ -720,6 +720,141 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         Assert.Equal(expected, actual);
     }
 
+    // DeviceBufferDescriptorPolicy: the V# a read uses is loaded from a table the user data point at, as a game's resource
+    // tables are, and the shader reads it and then the buffer on the device.
+    [Theory]
+    [InlineData("BufferLoadDword")]
+    [InlineData("BufferLoadFormatX")]
+    [InlineData("TBufferLoadFormatX")]
+    [InlineData("SBufferLoadDword")]
+    public void TableDescriptorReadOnTheDevice_ReadsTheBuffer(string opcode)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var load = opcode switch
+        {
+            "SBufferLoadDword" => ScalarBufferLoad(8, 16, 24),
+            "TBufferLoadFormatX" => BufferAccess(8, "TBufferLoadFormatX", 16, 0, 1, vectorData: 5) is var typed
+                ? typed with { Control = ((Gen5BufferMemoryControl)typed.Control!) with { Typed = true, TypedFormat = 22 } }
+                : null!,
+            _ => BufferAccess(8, opcode, 16, 0, 1, vectorData: 5),
+        };
+        var move = opcode == "SBufferLoadDword"
+            ? MoveVectorFromScalar(16, 5, 24)
+            : Nop(16);
+        var program = Program(ScalarLoad(0, AddressLow, 16, count: 4, immediateOffset: 16), load, move,
+            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 5), EndProgram(32));
+        var run = new Run(vulkan, program, bufferDescriptorsOnDevice: true);
+        Assert.Single(run.Plan.DeviceDescriptorAccesses);
+        Assert.Contains(run.Plan.Memory.Entries, access => access.Pc == 8 && access.DeviceDescriptor);
+        Assert.DoesNotContain(run.Plan.TableReads, read => run.Plan.Memory[read.Value.MemoryIndex].Pc == 0);
+        var data = new byte[64];
+        WriteWord(data, 16, (uint)(GuestBase + 48));
+        WriteWord(data, 20, (uint)(GuestBase >> 32) | (4u << 16));
+        WriteWord(data, 24, 4);
+        WriteWord(data, 28, 0x16204);
+        WriteWord(data, 48, 0x12345678);
+        run.MapPage(GuestBase, data);
+        run.Dispatch(GuestBase);
+        var result = run.ResultWord(0);
+        var faults = run.FaultWords();
+        run.Finish(output, nameof(TableDescriptorReadOnTheDevice_ReadsTheBuffer));
+        Assert.All(faults, word => Assert.Equal(0u, word));
+        Assert.Equal(0x12345678u, result);
+    }
+
+    // A scalar load reads its descriptor before it writes a destination: s[16:17] <- V# s[16:19] reads its second dword
+    // through the V# whose base the first dword overwrites.
+    [Fact]
+    public void TableDescriptorScalarLoadIntoItsOwnDescriptor_ReadsEachDwordThroughTheOriginalDescriptor()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var program = Program(ScalarLoad(0, AddressLow, 16, count: 4, immediateOffset: 16), ScalarBufferLoad(8, 16, 16, count: 2),
+            MoveVectorFromScalar(16, 5, 17), BufferAccess(20, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 5),
+            EndProgram(28));
+        var run = new Run(vulkan, program, bufferDescriptorsOnDevice: true);
+        Assert.Contains(run.Plan.Memory.Entries, access => access.Pc == 8 && access.DeviceDescriptor);
+        var data = new byte[64];
+        WriteWord(data, 16, (uint)(GuestBase + 48));
+        WriteWord(data, 20, (uint)(GuestBase >> 32) | (4u << 16));
+        WriteWord(data, 24, 4);
+        WriteWord(data, 28, 0x16204);
+        WriteWord(data, 48, 0x12345678);
+        WriteWord(data, 52, 0x9ABCDEF0);
+        run.MapPage(GuestBase, data);
+        run.Dispatch(GuestBase);
+        var result = run.ResultWord(0);
+        var faults = run.FaultWords();
+        run.Finish(output, nameof(TableDescriptorScalarLoadIntoItsOwnDescriptor_ReadsEachDwordThroughTheOriginalDescriptor));
+        Assert.All(faults, word => Assert.Equal(0u, word));
+        Assert.Equal(0x9ABCDEF0u, result);
+    }
+
+    // DeviceBufferDescriptorPolicy: a raw store whose V# is loaded from a table the user data point at stores through the
+    // page table on the device, lands in guest memory and marks the page as GPU-written, with no host binding.
+    [Fact]
+    public void TableDescriptorStoreOnTheDevice_WritesGuestMemory()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var program = Program(MoveVector(0, 5, 0x12345678), ScalarLoad(4, AddressLow, 16, count: 4, immediateOffset: 16),
+            BufferAccess(12, "BufferStoreDword", 16, 0, 1, vectorData: 5), EndProgram(20));
+        var run = new Run(vulkan, program, bufferDescriptorsOnDevice: true);
+        Assert.Contains(run.Plan.Memory.Entries,
+            access => access.Pc == 12 && access.DeviceDescriptor && access.Access is MemoryAccess.Write or MemoryAccess.Atomic);
+        Assert.DoesNotContain(run.Plan.TableReads, read => run.Plan.Memory[read.Value.MemoryIndex].Pc == 4);
+        var data = new byte[64];
+        WriteWord(data, 16, (uint)(GuestBase + 48));
+        WriteWord(data, 20, (uint)(GuestBase >> 32) | (4u << 16));
+        WriteWord(data, 24, 4);
+        WriteWord(data, 28, 0x16204);
+        run.MapPage(GuestBase, data);
+        run.Dispatch(GuestBase);
+        var faults = run.FaultWords();
+        var pageWord = run.PageWord(GuestBase, 48);
+        var pageWritten = run.PageWritten(GuestBase + 48);
+        run.Finish(output, nameof(TableDescriptorStoreOnTheDevice_WritesGuestMemory));
+        Assert.All(faults, word => Assert.Equal(0u, word));
+        Assert.Equal(0x12345678u, pageWord);
+        Assert.True(pageWritten);
+    }
+
+    // DeviceBufferDescriptorPolicy: a raw atomic whose V# is loaded from a table the user data point at updates guest
+    // memory through the page table on the device and returns the old value, with no host binding.
+    [Fact]
+    public void TableDescriptorAtomicOnTheDevice_UpdatesGuestMemory()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var atomic = BufferAccess(16, "BufferAtomicAdd", 16, 0, 1, vectorData: 2);
+        atomic = atomic with { Control = ((Gen5BufferMemoryControl)atomic.Control!) with { Glc = true } };
+        var program = Program(MoveVector(0, OffsetRegister, 0), ScalarLoad(4, AddressLow, 16, count: 4, immediateOffset: 16),
+            MoveVector(12, 2, 5), atomic,
+            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 2), EndProgram(32));
+        var run = new Run(vulkan, program, bufferDescriptorsOnDevice: true);
+        Assert.Contains(run.Plan.Memory.Entries,
+            access => access.Pc == 16 && access.DeviceDescriptor && access.Access is MemoryAccess.Write or MemoryAccess.Atomic);
+        Assert.DoesNotContain(run.Plan.TableReads, read => run.Plan.Memory[read.Value.MemoryIndex].Pc == 4);
+        var data = new byte[64];
+        WriteWord(data, 16, (uint)(GuestBase + 48));
+        WriteWord(data, 20, (uint)(GuestBase >> 32) | (4u << 16));
+        WriteWord(data, 24, 4);
+        WriteWord(data, 28, 0x16204);
+        WriteWord(data, 48, 100);
+        run.MapPage(GuestBase, data);
+        run.Dispatch(GuestBase);
+        var faults = run.FaultWords();
+        var result = run.ResultWord(0);
+        var pageWord = run.PageWord(GuestBase, 48);
+        var pageWritten = run.PageWritten(GuestBase + 48);
+        run.Finish(output, nameof(TableDescriptorAtomicOnTheDevice_UpdatesGuestMemory));
+        Assert.All(faults, word => Assert.Equal(0u, word));
+        Assert.Equal(100u, result);
+        Assert.Equal(105u, pageWord);
+        Assert.True(pageWritten);
+    }
+
     [Theory]
     [InlineData(8u, 1u)]
     [InlineData(4u, 1u)]
@@ -1329,9 +1464,10 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         private GpuBuffer? _pageTable;
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint threadCount = 1, ulong tableEntries = TableEntries,
-            uint localSize = 0, uint waveSize = 32, bool subgroup32 = false, bool preserveFloat = false)
+            uint localSize = 0, uint waveSize = 32, bool subgroup32 = false, bool preserveFloat = false,
+            bool bufferDescriptorsOnDevice = false)
         {
-            var (plan, resources, layout) = Prepare(program);
+            var (plan, resources, layout) = Prepare(program, bufferDescriptorsOnDevice: bufferDescriptorsOnDevice);
             Plan = plan;
             Request = new ShaderCompileRequest(plan, resources, layout)
             {

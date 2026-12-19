@@ -17,7 +17,7 @@ public sealed class ScalarDataReadPolicyTests
         Vop3(32, "VSubF32", 2, Gen5Operand.Scalar(19), Gen5Operand.Scalar(16)), EndProgram(40));
 
     private static ShaderResourcePlan Plan(Gen5ShaderProgram program, bool enabled, ShaderStage stage = ShaderStage.Compute) =>
-        ShaderResourcePlan.Extract(program, stage, Hash, 0, 2, scalarDataOnDevice: enabled);
+        ShaderResourcePlan.Extract(program, stage, Hash, 0, 2, scalarDataOnDevice: enabled, bufferDescriptorsOnDevice: false);
 
     [Fact]
     public void SixBoundsWordsUseOneExactGpuRangeWithoutHostDataReads()
@@ -65,6 +65,158 @@ public sealed class ScalarDataReadPolicyTests
         Assert.Empty(plan.DeviceAddressRanges);
         Assert.False(plan.Info.UsesDeviceAddresses);
         Assert.Single(plan.Info.Buffers);
+    }
+
+    [Fact]
+    public void DeviceBufferDescriptorsAreReadByTheShader()
+    {        var program = Program(ScalarLoad(0, 0, 4, 4), BufferLoad(8, 4), EndProgram(16));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: true);
+        Assert.Empty(plan.TableReads);
+        Assert.Empty(plan.Info.Buffers);
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        var memory = Assert.Single(plan.Memory.Entries, entry => entry.Kind == MemoryResourceKind.Buffer);
+        Assert.True(memory.DeviceDescriptor);
+        // The buffer the V# names is at an address no planned range covers: the whole mapping stays current.
+        Assert.False(plan.DeviceAddressReadsBounded);
+        Assert.False(plan.DeviceAddressReadsWindowed);
+
+        static bool UnexpectedRead(ulong address, out uint value) => throw new InvalidOperationException($"Host read at {address:X}");
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], UnexpectedRead, UnexpectedRead),
+            ref snapshot, ref specialization));
+
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false, 0);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
+    public void ARawStoreThroughADeviceDescriptorStaysOnTheDevice()
+    {
+        var program = Program(ScalarLoad(0, 0, 4, 4), BufferStore(8, 4), EndProgram(16));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: true);
+        var store = Assert.Single(plan.DeviceDescriptorAccesses);
+        Assert.True(plan.Memory.Entries[store].DeviceDescriptor);
+        Assert.Empty(plan.TableReads);
+        Assert.Empty(plan.Info.Buffers);
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        Assert.True(plan.Info.WritesDeviceAddresses);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Compile(plan, program), out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
+    public void ARawAtomicThroughADeviceDescriptorStaysOnTheDevice()
+    {
+        var program = Program(ScalarLoad(0, 0, 4, 4), BufferAtomicAdd(8, 4), EndProgram(16));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: true);
+        var atomic = Assert.Single(plan.DeviceDescriptorAccesses);
+        Assert.True(plan.Memory.Entries[atomic].DeviceDescriptor);
+        Assert.Empty(plan.Info.Buffers);
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        Assert.True(plan.Info.WritesDeviceAddresses);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Compile(plan, program), out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    private static ShaderCompileRequest Compile(ShaderResourcePlan plan, Gen5ShaderProgram program)
+    {
+        static bool UnexpectedRead(ulong address, out uint value) => throw new InvalidOperationException($"Host read at {address:X}");
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x1000, 0], UnexpectedRead, UnexpectedRead),
+            ref snapshot, ref specialization));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 2),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false, 0);
+        return new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 };
+    }
+
+    [Fact]
+    public void ADeviceBufferDescriptorBehindTheShaderBaseDeclaresThePageTable()
+    {
+        // The V# is read relative to the program counter: the page table and its scratch must still be declared.
+        var program = Program(
+            new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sop1, "SGetpcB64", [0u], [], [Gen5Operand.Scalar(4)], null),
+            Sop2(4, "SAddU32", 4, Gen5Operand.Scalar(4), Operand(0x100)),
+            Sop2(8, "SAddcU32", 5, Gen5Operand.Scalar(5), Operand(0)),
+            ScalarLoad(12, 4, destination: 8, count: 4), BufferLoad(20, 8), EndProgram(28));
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 64, bufferDescriptorsOnDevice: true);
+        Assert.Single(plan.DeviceDescriptorAccesses);
+        Assert.Empty(plan.Info.Buffers);
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        var resources = ResourceMaterializer.ApplyTo(plan, new ResourceSpecialization());
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(program), 0);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
+    public void AHostReadSpecializationProjectsOntoTheDeviceDescriptorPlan()
+    {
+        // A read through a loaded V# moves to the shader; the store keeps its host-bound buffer and its specialization.
+        var program = Program(ScalarLoad(0, 0, 4, 4), ScalarLoad(8, 0, 8, 4, immediateOffset: 16),
+            BufferLoad(16, 4), BufferStore(24, 8, formatted: true), EndProgram(32));
+        var host = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: false);
+        var device = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: true);
+        Assert.Equal(2, host.Info.Buffers.Count);
+        var kept = Assert.Single(device.Info.Buffers);
+        Assert.Equal(24u, kept.FirstUsePc);
+
+        var store = new BufferSpecialization(0x4D, DescriptorConstants.IdentityDestinationSelect);
+        var recorded = new ResourceSpecialization
+        {
+            BaseBufferCount = 2,
+            Buffers = [new(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect), store],
+        };
+        var projected = DeviceBufferDescriptorPolicy.Project(host, device, recorded, out var reason);
+        Assert.Empty(reason);
+        Assert.NotNull(projected);
+        Assert.Equal(1, projected.BaseBufferCount);
+        Assert.Equal([store], projected.Buffers);
+        ResourceMaterializer.ApplyTo(device, projected);
+
+        // Candidate buffers follow the host plan's flattened table: they do not project.
+        Assert.Null(DeviceBufferDescriptorPolicy.Project(host, device, new ResourceSpecialization
+        {
+            BaseBufferCount = 2,
+            Buffers = [.. recorded.Buffers, store],
+            BufferCandidateTables = [new(2, 1, 0, 1)],
+        }, out reason));
+        Assert.StartsWith("candidate_buffers=1", reason);
+    }
+
+    [Fact]
+    public void ABufferPastTheHostBindingBudgetProjectsWithTheDefaultState()
+    {
+        // The host plan binds the reads up to its budget, which leaves the last store unbound; the device plan reads
+        // every descriptor in the shader and stores through the page table, so it binds nothing.
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (var index = 0; index <= ShaderResourceInfo.MaxBuffers; index++)
+        {
+            instructions.Add(ScalarLoad(pc, 0, 4, 4, immediateOffset: 16 * index));
+            instructions.Add(index == ShaderResourceInfo.MaxBuffers ? BufferStore(pc + 8, 4) : BufferLoad(pc + 8, 4));
+            pc += 16;
+        }
+        instructions.Add(EndProgram(pc));
+        var program = Program([.. instructions]);
+        var host = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: false);
+        var device = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 2, bufferDescriptorsOnDevice: true);
+        Assert.DoesNotContain(host.Info.Buffers, buffer => buffer.Written);
+        Assert.Empty(device.Info.Buffers);
+        Assert.True(device.Info.WritesDeviceAddresses);
+
+        var recorded = ResourceSpecialization.Default(host.Info);
+        var projected = DeviceBufferDescriptorPolicy.Project(host, device, recorded, out var reason);
+        Assert.Empty(reason);
+        Assert.Equal(ResourceSpecialization.Default(device.Info), projected);
     }
 
     [Fact]

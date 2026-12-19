@@ -167,23 +167,25 @@ internal static class ResourceTestProgram
 
     public static Gen5ShaderProgram Program(params Gen5ShaderInstruction[] instructions) => new(0, instructions);
 
-    // The helpers plan scalar data reads into the host-flattened table unless a test asks for device reads, whatever the
-    // process default (ScalarDataReadPolicy).
+    // The helpers plan scalar data reads into the host-flattened table and buffer descriptors on the host unless a test
+    // asks for device reads, whatever the process default (ScalarDataReadPolicy, DeviceBufferDescriptorPolicy).
     public static ShaderResourcePlan Extract(Gen5ShaderProgram program, uint userDataBase = 0, uint userDataCount = 64, ShaderStage stage = ShaderStage.Compute,
         uint waveSize = 64, bool bindlessNullDescriptors = false, bool bindlessHeap = false) =>
         ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount, waveSize: waveSize,
-            bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, scalarDataOnDevice: false);
+            bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, scalarDataOnDevice: false,
+            bufferDescriptorsOnDevice: false);
 
     // The plan, its default specialization applied, and the layout of one program.
     public static (ShaderResourcePlan Plan, SpecializedResourceInfo Resources, BindingLayout Layout) Prepare(
         Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool usesDispatchThreadLimits = false, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
         bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false,
-        bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default)
+        bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default, bool bufferDescriptorsOnDevice = false)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
-            scalarDataOnDevice: scalarDataOnDevice, stableImageLimits: stableImageLimits);
+            scalarDataOnDevice: scalarDataOnDevice, stableImageLimits: stableImageLimits,
+            bufferDescriptorsOnDevice: bufferDescriptorsOnDevice);
         var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
         var layout = BindingLayout.Allocate(
             resources.Info,

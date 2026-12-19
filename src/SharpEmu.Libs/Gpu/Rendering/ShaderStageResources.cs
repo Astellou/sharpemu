@@ -60,6 +60,9 @@ public class ShaderProgramInfo
     public int InstanceOffsetScalarRegister { get; init; } = NoScalarRegister;
     public bool UsesDeviceAddresses { get; init; }
     public bool WritesDeviceAddresses { get; init; }
+    // A V# is read by the shader from guest memory, so the host cannot enumerate the buffer it names.
+    // DispatchChain must conservatively order this program with neighbouring dispatches.
+    public bool UsesRuntimeBufferDescriptors { get; init; }
     public bool DeviceAddressReadsBounded { get; init; }
 
     // See ShaderResourcePlan.DeviceAddressReadsWindowed.
