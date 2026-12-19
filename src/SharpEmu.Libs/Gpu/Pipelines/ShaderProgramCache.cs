@@ -3278,6 +3278,8 @@ internal sealed partial class ShaderProgramCache
             ScratchDwords = request.ScratchDwords,
             VertexFetchComponents = fetchComponents,
             Resources = resources,
+            ComputeSystemRegisters = request.ComputeSystemRegisters,
+            Plan = entry.Plan,
             Bindings = layout,
             CallRecordCallees = request.CallRecordCallees,
             MeshTask = TaskLaunch(request),

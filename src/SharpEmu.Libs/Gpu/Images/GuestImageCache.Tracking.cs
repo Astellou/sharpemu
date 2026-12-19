@@ -30,6 +30,8 @@ public sealed partial class GuestImageCache
             _pageOwners.GetOrCreate(page).Add(imageIdentifier);
         }
 
+        image.RegistrationCache = this;
+        image.RegistrationSlot = imageIdentifier;
         image.Registered = true;
         InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.RecencyEntryIndex = _recencyQueue.Insert(imageIdentifier, _collectionTick);
@@ -69,6 +71,7 @@ public sealed partial class GuestImageCache
 
         _totalUsedMemory -= accounted;
         image.Registered = false;
+        BumpStateEpoch();
         image.HeapChanged?.Invoke(image);
     }
 
@@ -165,6 +168,7 @@ public sealed partial class GuestImageCache
             _bufferCache.QueueResourceRetirement(() =>
             {
                 _slots.Erase(imageIdentifier);
+                BumpStateEpoch();
                 if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, -bytes);
                 Interlocked.Add(ref _pendingDestroyBytes, -bytes);
             });
@@ -172,11 +176,13 @@ public sealed partial class GuestImageCache
         else if (callerHoldsLock)
         {
             _slots.Erase(imageIdentifier);
+                BumpStateEpoch();
         }
         else
         {
             using var held = _lock.Hold();
             _slots.Erase(imageIdentifier);
+                BumpStateEpoch();
         }
     }
 
@@ -205,6 +211,7 @@ public sealed partial class GuestImageCache
 
         Interlocked.Increment(ref _parks);
         image.Parked = true;
+        BumpStateEpoch();
         image.ParkedTick = _collectionTick;
         _parked.Add(imageIdentifier);
     }

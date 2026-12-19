@@ -346,6 +346,12 @@ public sealed class ShaderCompileRequest
     public bool HostWave64Supported { get; init; }
     // True when a compute pipeline is pinned to 32-lane host subgroups (the host's subgroup lane id is below 32).
     public bool HostComputeSubgroup32 { get; init; }
+    public bool EnableWave64PrivateSpills { get; init; } = DefaultWave64PrivateSpills;
+
+    // SHARPEMU_WAVE64_PRIVATE_SPILLS=0 keeps paired lanes for programs whose only LDS use is private per-lane spills.
+    private static readonly bool DefaultWave64PrivateSpills =
+        Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PRIVATE_SPILLS") != "0";
+
     public uint MaxComputeSharedMemoryBytes { get; init; } = OfflineComputeSharedMemoryBytes;
     public bool EnableExecGuardElision { get; init; } = true;
     public bool IeeeMode { get; init; }
