@@ -2023,7 +2023,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var (obtainedBuffer, offset) = _worker
                 ? ObtainBufferForSlice(argumentsAddress, 3u * sizeof(uint), isWritten: false, isTexelBuffer: false)
-                : _bufferCache.ObtainBuffer(argumentsAddress, 3u * sizeof(uint), false);
+                : _bufferCache.ObtainBuffer(argumentsAddress, 3u * sizeof(uint), false, allowImportView: true);
             RecordIndirectDispatch(obtainedBuffer.Handle, offset, physicalAxisOfLogical);
             return true;
         }

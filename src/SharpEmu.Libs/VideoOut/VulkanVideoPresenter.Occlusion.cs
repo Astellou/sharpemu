@@ -178,6 +178,18 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // A GPU read after a dump gets the GPU-computed value in stream order; guest memory gets it later.
+        // Whether OverlayPendingDumps would copy any value into the range.
+        private bool HasPendingDumpOverlay(ulong address, ulong size)
+        {
+            if (_occlusionQueries is not { HasGpuResults: true }) return false;
+            foreach (var dump in _guestPublications.PendingDumps)
+            {
+                if (dump.GpuSlot >= 0 && address < dump.Address + dump.Size && dump.Address < address + size) return true;
+            }
+
+            return false;
+        }
+
         private void OverlayPendingDumps(GpuBuffer target, ulong targetOffset, ulong address, ulong size)
         {
             var dumps = _guestPublications.PendingDumps;

@@ -77,6 +77,22 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private long _gpuModifiedVersion;
     private readonly GuestPageTracker _tracker;
     private readonly GuestWriteReservations _managedWrites;
+    private readonly bool _zeroCopyReads;
+    // Experiment (SHARPEMU_ZERO_COPY_SKIP_UPLOADS=1): the sweep takes the CPU-dirty bits of import-pointed
+    // pages and then skips their upload, so the device copy that bindings read never receives those
+    // CPU writes. Off by default: the copy keeps receiving them.
+    private static readonly bool ZeroCopySkipsCopyUploads =
+        string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_ZERO_COPY_SKIP_UPLOADS"), "1", StringComparison.Ordinal);
+
+    // The pages device-address sweeps leave alone: device-address reads of an import-pointed page read
+    // the guest bytes in place, so the sweep has nothing to upload for them. Their CPU-dirty bits stay
+    // set, and a binding that reads the device copy uploads them when it obtains the buffer.
+    private PageCoverage? SweepExcludedPages => _zeroCopyReads && !ZeroCopySkipsCopyUploads ? _importPointed : null;
+    private readonly HostMemoryImports? _hostImports;
+    private readonly PageCoverage _importPointed = new();
+    private bool _zeroCopyDiag;
+    private readonly object _importInvalidationGate = new();
+    private readonly List<(ulong Address, ulong Size)> _pendingImportInvalidations = [];
     private readonly TransferRing _stageCapacity;
     private GpuRingBuffer _staging => _stageCapacity.Buffer;
     private readonly ParallelGuestCopy _sweepCopy;
@@ -111,6 +127,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
         _managedWrites = pages.ManagedWrites;
+        _zeroCopyReads = HostMemoryImports.Requested && device.ExternalHostMemorySupported;
+        _fatalStateCache = this;
+        if (_zeroCopyReads)
+        {
+            _hostImports = new HostMemoryImports(device, scheduler, CanReadGuest);
+            Console.Error.WriteLine("[GPU][INFO] Device-address zero-copy reads: on (guest memory imported as device memory)");
+            if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_ZERO_COPY_DIAG"), "1", StringComparison.Ordinal))
+            {
+                _zeroCopyDiag = true;
+                Console.Error.WriteLine("[GPU][INFO] Zero-copy download diagnostics: on (SHARPEMU_ZERO_COPY_DIAG=1)");
+            }
+        }
         _stageCapacity = new(this, GpuBufferUsage.Upload, 16 * MiB, 512 * MiB);
         // Up to three helper threads copy a large sweep's guest bytes with the render thread, and a large upload's.
         _sweepCopy = new ParallelGuestCopy(guest, Math.Clamp(Environment.ProcessorCount - 1, 0, 3));
@@ -139,6 +167,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
     internal Action<GpuBuffer, ulong, ulong, ulong>? OverlayGuestPublications { get; set; }
+
+    // Whether OverlayGuestPublications would copy anything into the range: an import is guest memory itself, so a
+    // binding with pending values to overlay keeps the device copy.
+    internal Func<ulong, ulong, bool>? HasGuestPublicationOverlay { get; set; }
 
     internal Func<long>? PublicationOrdinal { get; set; }
 
@@ -267,6 +299,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _faults.AwaitPendingWriteScan();
         }
 
+        AwaitImportStores(address, size);
         if (!_tracker.MayHaveGpuDirtyPages(address, size) && !MayHaveUnpublishedDeviceWrite(address, size))
         {
             return false;
@@ -433,7 +466,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public (GpuBuffer Buffer, ulong Offset) ObtainBuffer(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer = false,
         ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false,
-        bool marksWrittenPages = false)
+        bool marksWrittenPages = false, bool allowImportView = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -455,16 +488,24 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var memoSet = -1;
         (GpuBuffer? Buffer, ulong Offset) remembered = default;
+        // Guest bytes read at recording predate a device-address store not yet scanned, so a remembered binding and a
+        // stream upload cannot serve pages it may have reached through the import.
+        var unscannedImportStores = !isWritten && MayHoldUnscannedImportStores(guestAddress, size);
         if (!isWritten && ObtainMemoUse != ObtainMemoMode.Off)
         {
             memoSet = ObtainMemoSet(guestAddress, size);
-            if (TryServeObtainMemo(memoSet, guestAddress, size, isTexelBuffer, out remembered))
+            if (!unscannedImportStores && TryServeObtainMemo(memoSet, guestAddress, size, isTexelBuffer, out remembered))
             {
                 return (remembered.Buffer!, remembered.Offset);
             }
         }
 
-        if (!isWritten && allowStream && !requiresDeviceAddress &&
+        if (!isWritten && allowImportView && TryObtainImportView(guestAddress, size, isTexelBuffer) is { } import)
+        {
+            return import;
+        }
+
+        if (!isWritten && allowStream && !requiresDeviceAddress && !unscannedImportStores &&
             _tracker.HasCpuDirtyPages(guestAddress, size) &&
             !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
             (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
@@ -538,7 +579,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // A program that marks the pages it writes lets a later scan return the others (RefineProvisionalWrites).
             TrackWrittenRange(buffer, guestAddress, size, provisional: marksWrittenPages && _faults.CoversWrites(guestAddress, size));
         }
-        else OverlayGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
+        else
+        {
+            var refreshedBefore = _zeroCopyDiag ? Interlocked.Read(ref ImportCopyRefreshBytes) : 0;
+            RefreshCopyFromImport(buffer, guestAddress, size);
+            if (_zeroCopyDiag)
+            {
+                NoteImportRefreshForDiag(guestAddress, size, isTexelBuffer, allowImportView,
+                    Interlocked.Read(ref ImportCopyRefreshBytes) - refreshedBefore);
+            }
+
+            OverlayGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
+            NoteCopyReadOverImportForDiag(guestAddress, size);
+        }
 
         if (memoSet >= 0)
         {
@@ -548,15 +601,376 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return (buffer, buffer.Offset(guestAddress));
     }
 
+    public static long ImportViewBindings;
+    public static long ImportCopyRefreshes;
+    public static long ImportCopyRefreshBytes;
+
+    // A device-address store through an entry pointing into the import lands in the guest bytes when the GPU runs it,
+    // and the copy learns of it only after the write scan. A read binding that keeps the copy over such pages while a
+    // store may be unscanned therefore records a GPU copy of the guest bytes into the copy, ordered after the earlier
+    // work of the command stream (the stores) and before the read: guest bytes staged at recording would predate the
+    // stores. Pages the copy is authoritative for (GPU-dirty) keep their bytes.
+    // Diagnostic (SHARPEMU_ZERO_COPY_DIAG=1): why a read that refreshed its copy from the import did not take the import
+    // view, which callers ask for those reads (a sampled stack) and how many bytes they copy.
+    [Flags]
+    private enum ImportViewRefusal
+    {
+        None = 0,
+        CallerKeepsCopy = 1,
+        Texel = 2,
+        PartlyCopyPointed = 4,
+        GpuDirty = 8,
+        ImageBytes = 16,
+        Overlay = 32,
+        AcrossImports = 64,
+    }
+
+    private static readonly Dictionary<ImportViewRefusal, (long Reads, long Bytes, long Requested)> _refreshByRefusal = new();
+    private static readonly Dictionary<string, (long Reads, long Bytes, long Requested)> _refreshByCaller = new();
+    private static long _refreshDiagReads;
+    private const int RefreshCallerSampling = 16;
+
+    private void NoteImportRefreshForDiag(ulong address, ulong size, bool isTexelBuffer, bool allowImportView, long copied)
+    {
+        if (copied == 0)
+        {
+            return;
+        }
+
+        var refusal = ImportViewRefusal.None;
+        if (!allowImportView) refusal |= ImportViewRefusal.CallerKeepsCopy;
+        if (isTexelBuffer) refusal |= ImportViewRefusal.Texel;
+        if (!_importPointed.IsCovered(address, size)) refusal |= ImportViewRefusal.PartlyCopyPointed;
+        if (_tracker.MayHaveGpuDirtyPages(address, size) && _tracker.HasGpuDirtyPages(address, size)) refusal |= ImportViewRefusal.GpuDirty;
+        if (ImageCache?.QueryRegion(address, size).GpuImageBytes == true) refusal |= ImportViewRefusal.ImageBytes;
+        if (HasGuestPublicationOverlay?.Invoke(address, size) == true) refusal |= ImportViewRefusal.Overlay;
+        if (!_hostImports!.TryGetImportBuffer(address, size, out _, out _)) refusal |= ImportViewRefusal.AcrossImports;
+        lock (_refreshByRefusal)
+        {
+            var entry = _refreshByRefusal.GetValueOrDefault(refusal);
+            _refreshByRefusal[refusal] = (entry.Reads + 1, entry.Bytes + copied, entry.Requested + (long)size);
+            if (_refreshDiagReads++ % RefreshCallerSampling != 0)
+            {
+                return;
+            }
+
+            var frames = new System.Diagnostics.StackTrace(2, false).GetFrames();
+            var caller = new System.Text.StringBuilder();
+            var taken = 0;
+            foreach (var frame in frames)
+            {
+                if (frame.GetMethod() is not { } method || method.DeclaringType == typeof(GuestBufferCache)) continue;
+                if (taken++ != 0) caller.Append(" < ");
+                caller.Append(method.DeclaringType?.Name).Append('.').Append(method.Name);
+                if (taken == 4) break;
+            }
+
+            var key = $"{refusal} @ {caller}";
+            var sampled = _refreshByCaller.GetValueOrDefault(key);
+            _refreshByCaller[key] = (sampled.Reads + 1, sampled.Bytes + copied, sampled.Requested + (long)size);
+        }
+    }
+
+    // The diagnostic's totals since the last report, largest copied bytes first; null when nothing was recorded.
+    internal static string? TakeImportRefreshReport()
+    {
+        lock (_refreshByRefusal)
+        {
+            if (_refreshByRefusal.Count == 0) return null;
+        }
+
+        var report = new System.Text.StringBuilder("[GPU][ZERO_COPY_DIAG] import refreshes by refusal:");
+        lock (_refreshByRefusal)
+        {
+            foreach (var (refusal, totals) in _refreshByRefusal.OrderByDescending(static entry => entry.Value.Bytes))
+            {
+                report.Append(FormattableString.Invariant(
+                    $" [{refusal}] reads={totals.Reads} copied_mb={totals.Bytes / 1048576.0:F0} avg_read_kb={totals.Requested / 1024.0 / totals.Reads:F0};"));
+            }
+
+            report.Append(FormattableString.Invariant($"\n[GPU][ZERO_COPY_DIAG] import refreshes by caller (1 in {RefreshCallerSampling} reads):"));
+            foreach (var (caller, totals) in _refreshByCaller.OrderByDescending(static entry => entry.Value.Bytes).Take(12))
+            {
+                report.Append(FormattableString.Invariant(
+                    $"\n  reads={totals.Reads} copied_mb={totals.Bytes / 1048576.0:F0} avg_read_kb={totals.Requested / 1024.0 / totals.Reads:F0} {caller}"));
+            }
+
+            _refreshByRefusal.Clear();
+            _refreshByCaller.Clear();
+        }
+
+        return report.ToString();
+    }
+
+    private bool MayHoldUnscannedImportStores(ulong address, ulong size) =>
+        _zeroCopyReads && !ZeroCopySkipsCopyUploads && size != 0 && _faults.HasUnpublishedWrites && OverlapsImportPointed(address, size);
+
+    private void RefreshCopyFromImport(GpuBuffer buffer, ulong guestAddress, ulong size)
+    {
+        if (!MayHoldUnscannedImportStores(guestAddress, size))
+        {
+            return;
+        }
+
+        var end = guestAddress + size;
+        var cursor = guestAddress;
+        while (cursor < end)
+        {
+            var pageEnd = Math.Min(end, (cursor & ~(CachingPageSize - 1)) + CachingPageSize);
+            if (!RefreshesFromImport(cursor, pageEnd - cursor))
+            {
+                cursor = pageEnd;
+                continue;
+            }
+
+            var runEnd = pageEnd;
+            while (runEnd < end)
+            {
+                var nextEnd = Math.Min(end, runEnd + CachingPageSize);
+                if (!RefreshesFromImport(runEnd, nextEnd - runEnd)) break;
+                runEnd = nextEnd;
+            }
+
+            CopyRunFromImport(buffer, cursor, runEnd - cursor);
+            cursor = runEnd;
+        }
+    }
+
+    private bool RefreshesFromImport(ulong address, ulong size) =>
+        _importPointed.IsCovered(address, size) &&
+        !(_tracker.MayHaveGpuDirtyPages(address, size) && _tracker.HasGpuDirtyPages(address, size));
+
+    // Copies a run from the imports into the copy, one copy per stretch that stays inside one import.
+    private void CopyRunFromImport(GpuBuffer buffer, ulong address, ulong size)
+    {
+        var end = address + size;
+        GpuBuffer? import = null;
+        ulong importOffset = 0, start = 0, length = 0;
+        while (address < end)
+        {
+            var take = Math.Min(end, (address & ~(CachingPageSize - 1)) + CachingPageSize) - address;
+            var found = _hostImports!.TryGetImportBuffer(address, take, out var pageImport, out var pageOffset);
+            if (found && pageImport == import && pageOffset == importOffset + length)
+            {
+                length += take;
+            }
+            else
+            {
+                if (import is not null) RecordCopyFromImport(buffer, import, importOffset, start, length);
+                // An entry pointing into the import has an import behind it; a page without one keeps its copy.
+                (import, importOffset, start, length) = found ? (pageImport, pageOffset, address, take) : (null, 0UL, 0UL, 0UL);
+            }
+
+            address += take;
+        }
+
+        if (import is not null) RecordCopyFromImport(buffer, import, importOffset, start, length);
+    }
+
+    private void RecordCopyFromImport(GpuBuffer buffer, GpuBuffer import, ulong importOffset, ulong address, ulong size)
+    {
+        var destinationOffset = buffer.Offset(address);
+        buffer.NoteGpuWrite(destinationOffset, size);
+        Interlocked.Increment(ref ImportCopyRefreshes);
+        Interlocked.Add(ref ImportCopyRefreshBytes, (long)size);
+        var command = _scheduler.Current;
+        command.EndRendering();
+        var native = new CommandBuffer(command.TransferHandle);
+        var vk = _device.Vk;
+        // The stores reach the import through device addresses, not through the import's handle: a memory barrier
+        // orders them, where a buffer barrier on the import would not name the access.
+        var stores = new MemoryBarrier2
+        {
+            SType = StructureType.MemoryBarrier2,
+            SrcAccessMask = AccessFlags2.MemoryWriteBit,
+            DstAccessMask = AccessFlags2.TransferReadBit,
+        };
+        var before = new BufferMemoryBarrier2
+        {
+            SType = StructureType.BufferMemoryBarrier2,
+            SrcAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit,
+            DstAccessMask = AccessFlags2.TransferWriteBit,
+            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+            Buffer = buffer.Handle,
+            Offset = destinationOffset,
+            Size = size,
+        };
+        VulkanSynchronization.PipelineBarrier(vk, native, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, 0,
+            1, &stores, 1, &before, 0, null, BarrierSource.Upload);
+        var region = new BufferCopy(importOffset, destinationOffset, size);
+        vk.CmdCopyBuffer(native, import.Handle, buffer.Handle, 1, &region);
+        var after = before;
+        after.SrcAccessMask = AccessFlags2.TransferWriteBit;
+        after.DstAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+        VulkanSynchronization.PipelineBarrier(vk, native, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, 0,
+            0, null, 1, &after, 0, null, BarrierSource.Upload);
+    }
+
+    // A read binding over pages whose entries point into the import binds the import itself: the shader reads the guest
+    // bytes in place, as device-address loads of the same pages do, so the CPU uploads nothing and the copy is not a
+    // second, older version of those pages. A page the copy is authoritative for (GPU-dirty), image contents newer than
+    // the guest bytes, pending values a copy would overlay, texel views and a range two imports share keep the copy.
+    private (GpuBuffer Buffer, ulong Offset)? TryObtainImportView(ulong guestAddress, ulong size, bool isTexelBuffer)
+    {
+        if (!_zeroCopyReads || ZeroCopySkipsCopyUploads || isTexelBuffer ||
+            !_importPointed.IsCovered(guestAddress, size) ||
+            _tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size) ||
+            ImageCache?.QueryRegion(guestAddress, size).GpuImageBytes == true ||
+            HasGuestPublicationOverlay?.Invoke(guestAddress, size) == true ||
+            !_hostImports!.TryGetImportBuffer(guestAddress, size, out var buffer, out var offset))
+        {
+            return null;
+        }
+
+        Interlocked.Increment(ref ImportViewBindings);
+        return (buffer, offset);
+    }
+
     // Binding marked the earlier tick. The shader was recorded after a submission boundary,
     // so a readback waiting on the binding could publish before this write.
     internal void NoteShaderWriteAfterSubmit(GpuBuffer buffer, ulong address, ulong size)
     {
-        if (!ReferenceEquals(buffer, FindOwner(address, size))) return;
+        if (!ReferenceEquals(buffer, FindOwner(address, size)))
+        {
+            if (_zeroCopyDiag)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][ZERO_COPY_DIAG] shader write owner mismatch addr=0x{address:X} size=0x{size:X}");
+            }
+
+            return;
+        }
+
         using var claim = _managedWrites.BeginGpuClaim(address, size);
         buffer.NoteGpuWrite(buffer.Offset(address), size);
-        _tracker.MarkGpuDirtyPages(address, size);
-        TrackWrittenRange(buffer, address, size);
+        // The check and the transition share the region lock with a concurrent retirement marking
+        // the same pages CPU-dirty, so a page the CPU owns stays the CPU's instead of failing: its
+        // guest bytes reach the copy at the next sync, as for any other GPU write it preempts.
+        var accepted = new List<GuestSpan>();
+        _tracker.MarkGpuDirtyUnlessCpuDirty(address, size, accepted);
+        TrackWrittenRange(buffer, address, size, retireImports: false);
+        // The store made its pages copy-authoritative: their entries pointing into the import are
+        // rewritten to the copy now, so device-address reads see the store, as they would without
+        // imports. Retiring instead would upload the guest bytes over the copy — dropping the store,
+        // which may still be in flight — and re-import pages the copy now owns. Downloads then
+        // publish the store bytes and the sweep re-imports the pages, as without imports.
+        if (_zeroCopyReads && !_scheduler.Current.IsInvalid)
+        {
+            RefreshImportPointedPagesBeforeRepoint(buffer, address, size, accepted);
+            RepointPagesToCopy(buffer, address, size);
+        }
+        else if (_zeroCopyDiag)
+        {
+            Console.Error.WriteLine(
+                $"[GPU][ZERO_COPY_DIAG] shader write leaves entries un-repointed addr=0x{address:X} size=0x{size:X} currentInvalid={_scheduler.Current.IsInvalid}");
+            InvalidateImportEntries(address, size);
+        }
+        else
+        {
+            InvalidateImportEntries(address, size);
+        }
+    }
+
+    // Rewrites the page-table entries of the range's pages: a page the tracker still holds GPU-dirty
+    // points into the copy, a clean page into the import, the sweep's own policy.
+    private void RepointPagesToCopy(GpuBuffer buffer, ulong address, ulong size)
+    {
+        if (!PageOwnerTable.TryGetPageRange(buffer.RangeBegin, buffer.RangeSize, out var ownerFirst, out _))
+        {
+            return;
+        }
+
+        var firstPage = address >> PageOwnerTable.PageBits;
+        var lastPage = (address + size - 1) >> PageOwnerTable.PageBits;
+        WritePageTableEntries(firstPage, lastPage - firstPage + 1, ownerFirst, buffer);
+    }
+
+    public static long StoreRepointRefreshedPages;
+    public static long StoreRepointTakenPages;
+
+    // A store through a binding lands in the copy, so the store's import-pointed pages are repointed
+    // to the copy. Their guest bytes reach the copy first: the zero-copy sweep never uploads
+    // import-pointed pages, so the copy can miss every CPU write since the page was imported, and
+    // device-address reads would then serve stale descriptors. The store's own bytes are left alone —
+    // the copy holds or is about to receive them — so the refresh copies byte-exact page parts around
+    // the store instead of page-granular uploads that would overwrite them. The copies record on the
+    // current command buffer, submitted after the store's, so they never land before it.
+    //
+    // A page the CPU owns (its flip was rejected) would otherwise keep pointing into the import,
+    // where the store stays invisible and retirement sacrifices its bytes: descriptors the guest
+    // never received read as garbage. Once the page's CPU bytes reached the copy around the store,
+    // the page passes to the copy's authority and the repoint serves both.
+    private void RefreshImportPointedPagesBeforeRepoint(GpuBuffer buffer, ulong address, ulong size, List<GuestSpan> accepted)
+    {
+        var storeEnd = address + size;
+        var firstPage = address & ~(CachingPageSize - 1);
+        var lastPage = (storeEnd - 1) & ~(CachingPageSize - 1);
+        var refreshedPages = 0;
+        var takenPages = 0;
+        for (var page = firstPage; page <= lastPage; page += CachingPageSize)
+        {
+            if (!_importPointed.IsCovered(page, CachingPageSize))
+            {
+                continue;
+            }
+
+            var acceptedPage = false;
+            foreach (var run in accepted)
+            {
+                if (page < run.Address + run.Size && run.Address < page + CachingPageSize)
+                {
+                    acceptedPage = true;
+                    break;
+                }
+            }
+
+            var headEnd = Math.Min(address, page + CachingPageSize);
+            var tailStart = Math.Max(storeEnd, page);
+            if (UploadGuestBytesBeforeRepoint(buffer, page, headEnd - page) |
+                UploadGuestBytesBeforeRepoint(buffer, tailStart, page + CachingPageSize - tailStart))
+            {
+                refreshedPages++;
+            }
+
+            if (!acceptedPage)
+            {
+                _tracker.TakeCpuPagesMarkGpuDirty(page, CachingPageSize);
+                takenPages++;
+            }
+        }
+
+        if (refreshedPages != 0)
+        {
+            Interlocked.Add(ref StoreRepointRefreshedPages, refreshedPages);
+        }
+
+        if (takenPages != 0)
+        {
+            Interlocked.Add(ref StoreRepointTakenPages, takenPages);
+        }
+    }
+
+    // Copies guest bytes into the copy with a byte-exact device copy, so a page partially covered by
+    // the in-flight store keeps the store's bytes.
+    private bool UploadGuestBytesBeforeRepoint(GpuBuffer buffer, ulong guestAddress, ulong size)
+    {
+        if (size == 0 || !_tracker.MayHaveCpuDirtyPages(guestAddress, size))
+        {
+            return false;
+        }
+
+        var staging = _stageCapacity.Request(size);
+        if (!staging.TryMap(size, out var stageOffset, 16) ||
+            !_backing.TryReadBacking(guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size)))
+        {
+            throw SubmissionScheduler.Fatal(
+                $"Cannot refresh import-pointed pages before a store repoint: address=0x{guestAddress:X16} size=0x{size:X16}.");
+        }
+
+        staging.Commit();
+        buffer.CopyFrom(_scheduler.Current, staging, stageOffset, buffer.Offset(guestAddress), size, AccessFlags.HostWriteBit);
+        return true;
     }
 
     // Pages that device-address stores and atomics wrote (BdaFaultProcessor's write scan): each owner over them now holds GPU
@@ -571,6 +985,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         ConfirmProvisionalWrites(address, size);
         var end = address + size;
         var accepted = new List<GuestSpan>();
+        var landedInGuest = new List<GuestSpan>();
         var index = _registry.FindFirstOverlappingIndex(address);
         for (; index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
         {
@@ -583,26 +998,154 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             TouchBuffer(id);
             using var claim = _managedWrites.BeginGpuClaim(start, finish - start);
             var first = accepted.Count;
-            _tracker.MarkGpuDirtyUnlessCpuDirty(start, finish - start, accepted);
+            var guestFirst = landedInGuest.Count;
+            if (_zeroCopyReads)
+            {
+                // A store through an entry pointing into guest memory landed there: the guest bytes are
+                // the newest, so the page returns to CPU ownership and the copy refreshes from them at
+                // its next sync. A store through a copy entry is GPU data in the copy, as without imports.
+                SplitImportPointed(start, finish - start, landedInGuest, accepted);
+            }
+
+            if (!_zeroCopyReads)
+            {
+                _tracker.MarkGpuDirtyUnlessCpuDirty(start, finish - start, accepted);
+            }
+
             for (var range = first; range < accepted.Count; range++)
             {
                 var run = accepted[range];
                 buffer.NoteGpuWrite(buffer.Offset(run.Address), run.Size);
                 TrackWrittenRange(buffer, run.Address, run.Size);
             }
+
+            for (var range = guestFirst; range < landedInGuest.Count; range++)
+            {
+                var run = landedInGuest[range];
+                // The store landed in the guest bytes, so they are the newest and the entry can keep
+                // serving them. A page the tracker still holds GPU-dirty keeps pointing into the
+                // import instead: its copy is stale and downloads skip it, so nothing publishes the
+                // store over the guest bytes the copy lacks.
+                _ = _tracker.TryMarkCpuDirtyIfGpuClean(run.Address, run.Size);
+            }
         }
 
-        if (accepted.Count == 0) return;
+        ReportGuestStoresUnderCopyReadsForDiag(landedInGuest);
+        if (accepted.Count == 0 && landedInGuest.Count == 0) return;
         Interlocked.Increment(ref DeviceAddressWriteRanges);
         if (ImageCache is { } images)
         {
             foreach (var run in accepted)
                 images.InvalidateMemoryCopiesFromDeviceWrite(run.Address, run.Size);
+            foreach (var run in landedInGuest)
+                images.InvalidateMemoryCopiesFromDeviceWrite(run.Address, run.Size);
         }
     }
 
-    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool provisional = false)
+    // Diagnostic (SHARPEMU_ZERO_COPY_DIAG=1): binding reads served from the device copy over pages whose
+    // entries point into the import. A device-address store into such a page lands in guest memory and
+    // reaches the copy only after its write scan, so a binding read recorded in between misses it.
+    private readonly record struct CopyReadOverImport(ulong Address, ulong Size, ulong Tick);
+    private readonly CopyReadOverImport[] _copyReadsOverImport = new CopyReadOverImport[1024];
+    private long _copyReadsOverImportCount;
+    private readonly object _copyReadsOverImportGate = new();
+    private static long _guestStoresUnderCopyReads;
+    private static int _guestStoreUnderCopyReadReports;
+
+    private void NoteCopyReadOverImportForDiag(ulong address, ulong size)
     {
+        if (!_zeroCopyDiag || size == 0)
+        {
+            return;
+        }
+
+        var end = address + size;
+        var pointed = false;
+        for (var page = address & ~(CachingPageSize - 1); page < end && !pointed; page += CachingPageSize)
+        {
+            pointed = _importPointed.IsCovered(page, CachingPageSize);
+        }
+
+        if (!pointed)
+        {
+            return;
+        }
+
+        lock (_copyReadsOverImportGate)
+        {
+            _copyReadsOverImport[_copyReadsOverImportCount++ % _copyReadsOverImport.Length] =
+                new CopyReadOverImport(address, size, _scheduler.CurrentTick);
+        }
+    }
+
+    private void ReportGuestStoresUnderCopyReadsForDiag(List<GuestSpan> landedInGuest)
+    {
+        if (!_zeroCopyDiag || landedInGuest.Count == 0)
+        {
+            return;
+        }
+
+        lock (_copyReadsOverImportGate)
+        {
+            var recorded = (int)Math.Min(_copyReadsOverImportCount, _copyReadsOverImport.Length);
+            foreach (var run in landedInGuest)
+            {
+                for (var slot = 0; slot < recorded; slot++)
+                {
+                    var read = _copyReadsOverImport[slot];
+                    if (read.Address >= run.Address + run.Size || run.Address >= read.Address + read.Size)
+                    {
+                        continue;
+                    }
+
+                    var total = Interlocked.Increment(ref _guestStoresUnderCopyReads);
+                    if (Interlocked.Increment(ref _guestStoreUnderCopyReadReports) <= 64)
+                    {
+                        Console.Error.WriteLine(
+                            $"[GPU][ZERO_COPY_DIAG] device store landed in guest under a copy-served binding read " +
+                            $"store=0x{run.Address:X}+0x{run.Size:X} read=0x{read.Address:X}+0x{read.Size:X} " +
+                            $"read_tick={read.Tick} now_tick={_scheduler.CurrentTick} total={total}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Splits a range into the pages whose entries point into guest memory (their device-address writes
+    // land in the guest bytes) and the pages whose entries point into the device copy.
+    private void SplitImportPointed(ulong address, ulong size, List<GuestSpan> importPointed, List<GuestSpan> deviceCopied)
+    {
+        var cursor = address;
+        var end = address + size;
+        while (cursor < end)
+        {
+            var pageAddress = cursor & ~(CachingPageSize - 1);
+            var stop = Math.Min(end, pageAddress + CachingPageSize);
+            var target = _importPointed.IsCovered(cursor, stop - cursor) ? importPointed : deviceCopied;
+            if (target.Count > 0 && target[^1].Address + target[^1].Size == cursor)
+            {
+                target[^1] = new GuestSpan(target[^1].Address, target[^1].Size + (stop - cursor));
+            }
+            else
+            {
+                target.Add(new GuestSpan(cursor, stop - cursor));
+            }
+
+            cursor = stop;
+        }
+    }
+
+    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool provisional = false,
+        bool retireImports = true)
+    {
+        // Every path that makes pages GPU-written must retire their import-pointed entries now, before
+        // the recorded writes execute: the copy must hold the guest's bytes when the entries point into
+        // it, or a download would publish its stale bytes over the guest.
+        if (retireImports)
+        {
+            RetireImportPointedRange(address, size);
+        }
+
         if (provisional)
         {
             NoteProvisionalWrite(address, size);
@@ -1028,7 +1571,55 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public const ulong MaxHostCopyWords = 4 * 1024 * 1024;
 
-    internal void NoteDeviceAddressWriter() => _faults.NoteDeviceAddressWriter();
+    internal void NoteDeviceAddressWriter()
+    {
+        Volatile.Write(ref _lastDeviceWriterTick, _scheduler.CurrentTick);
+        _faults.NoteDeviceAddressWriter();
+    }
+
+    // The tick of the newest recorded device-address writer. Its stores through entries pointing into the import land in
+    // the guest bytes only when the GPU runs it (AwaitImportStores).
+    private ulong _lastDeviceWriterTick;
+
+    // A CPU read that synchronizes with the command stream over pages whose entries point into the import waits until the
+    // GPU has run every device-address writer recorded so far: their stores land in the guest bytes, not in a copy a
+    // download could publish, so the guest bytes are current only once those writers have run.
+    private void AwaitImportStores(ulong address, ulong size)
+    {
+        if (!_zeroCopyReads || ZeroCopySkipsCopyUploads || size == 0)
+        {
+            return;
+        }
+
+        var tick = Volatile.Read(ref _lastDeviceWriterTick);
+        if (tick == 0 || tick <= _scheduler.CompletedTick || !OverlapsImportPointed(address, size))
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref ImportStoreWaits);
+        if (_relay.IsGpuQueueThread)
+        {
+            _scheduler.Wait(tick);
+            return;
+        }
+
+        // Waiting for the tick still being recorded submits it, which only the queue thread may do.
+        _ = _relay.TryRunOnGpuQueue(() => _scheduler.Wait(Math.Min(tick, _scheduler.CurrentTick)));
+    }
+
+    public static long ImportStoreWaits;
+
+    private bool OverlapsImportPointed(ulong address, ulong size)
+    {
+        var end = address + size;
+        for (var page = address & ~(CachingPageSize - 1); page < end; page += CachingPageSize)
+        {
+            if (_importPointed.IsCovered(page, CachingPageSize)) return true;
+        }
+
+        return false;
+    }
 
     // A device-address write scan is requested or in flight: until it completes, tracked pages may hold
     // stores the guest bytes lack and the tracker's clean states are not trustworthy for a CPU read.
@@ -1048,8 +1639,22 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
 
+        var accepted = new List<GuestSpan>();
         var gpuDirty = new List<GuestSpan>();
-        _tracker.MarkGpuDirtyUnlessCpuDirty(address, size, gpuDirty);
+        if (_zeroCopyReads)
+        {
+            // Pages whose entries point into guest memory already hold every store made through them:
+            // the CPU reads the guest bytes and no download publishes anything.
+            SplitImportPointed(address, size, [], accepted);
+            foreach (var span in accepted)
+            {
+                _tracker.MarkGpuDirtyUnlessCpuDirty(span.Address, span.Size, gpuDirty);
+            }
+        }
+        else
+        {
+            _tracker.MarkGpuDirtyUnlessCpuDirty(address, size, gpuDirty);
+        }
 
         foreach (var span in gpuDirty)
         {
@@ -1383,6 +1988,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // preparation to zero them: the flush runs on the render thread, where a command buffer is recording.
     void IGuestBufferStore.RetireDeviceAddressCoverage(ulong address, ulong size)
     {
+        // The unmap removed the backing its imports alias: drop them before anything re-publishes an
+        // entry into the range, or the next publication would serve the old mapping's bytes again.
+        _hostImports?.Invalidate(address, size);
         if (!RetireUnmappedCoverage || size == 0 || GpuMemory is not { } memory || !IsValidRange(address, size))
         {
             return;
@@ -1494,6 +2102,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
 
                 _bdaPageTable.Fill(runStart * sizeof(ulong), runPages * sizeof(ulong), 0);
+                _importPointed.Set(runStart << PageOwnerTable.PageBits, runPages << PageOwnerTable.PageBits, false);
                 Interlocked.Add(ref RetiredCoveragePages, (long)runPages);
                 runPages = 0;
             }
@@ -1556,13 +2165,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
 
                 _sparseTable?.Cover(runStart * sizeof(ulong), runPages * sizeof(ulong));
-                var addresses = new ulong[runPages];
-                for (ulong page = 0; page < runPages; page++)
-                {
-                    addresses[page] = buffer.DeviceAddress + ((runStart - ownerFirstPage + page) << CachingPageBits);
-                }
-
-                WriteDataBuffer(_bdaPageTable, runStart * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
+                WritePageTableEntries(runStart, runPages, ownerFirstPage, buffer);
                 _bufferPages.Set(runStart << PageOwnerTable.PageBits, runPages << PageOwnerTable.PageBits, covered: true);
                 _registrationGeneration++;
                 republished = true;
@@ -1726,6 +2329,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         FlushRetiredCoverage();
+        FlushImportInvalidations();
 
         var traceAddress = GuestGpuMemoryHook.TraceAddress;
         var traceCovered = false;
@@ -1801,7 +2405,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                                 {
                                     for (var slot = 0; slot < _journalScratchCount; slot++)
                                     {
-                                        _tracker.TakeJournalCpuDirtyPages(plan, _bufferPages, _journalScratchBlocks[slot], _journalScratchPages[slot], upload);
+                                        _tracker.TakeJournalCpuDirtyPages(plan, _bufferPages, _journalScratchBlocks[slot], _journalScratchPages[slot], upload, SweepExcludedPages);
                                     }
 
                                     flush();
@@ -1810,7 +2414,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
                             if (stale)
                             {
-                                _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, upload, flush);
+                                _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, upload, flush, SweepExcludedPages);
                             }
 
                             state.Journal = stale ? -1 : anchor;
@@ -1818,7 +2422,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                         else
                         {
                             var anchor = _tracker.CpuDirtyJournalEnd;
-                            _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, upload, flush);
+                            _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, upload, flush, SweepExcludedPages);
                             state.Journal = anchor;
                         }
                     }
@@ -1888,6 +2492,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         FlushRetiredCoverage();
+        FlushImportInvalidations();
 
         var state = FullBdaState(mapping);
         TouchDeviceAddressBuffers(spans, state);
@@ -2104,7 +2709,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
             var start = Math.Max(buffer.RangeBegin, guestAddress);
             var finish = Math.Min(buffer.RangeEnd, end);
-            if (start < finish && _tracker.MayHaveCpuDirtyPages(start, finish - start))
+            if (start < finish && _tracker.MayHaveCpuDirtyPages(start, finish - start) &&
+                !(_zeroCopyReads && _importPointed.IsCovered(start, finish - start)))
                 _ = SynchronizeBuffer(buffer, start, finish - start, false, false, preserveCpuWriteHotPages: false);
         }
     }
@@ -2227,6 +2833,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private void UploadClearedRun(ulong runAddress, ulong runSize)
     {
         CountSweptPages(runAddress, runSize);
+        if (_zeroCopyReads && ZeroCopySkipsCopyUploads && _importPointed.IsCovered(runAddress, runSize))
+        {
+            // The run's entries point into guest memory: device-address loads read the CPU's bytes in
+            // place, so the copy needs no upload for them.
+            return;
+        }
+
         var runEnd = runAddress + runSize;
         var index = _registry.FindFirstOverlappingIndex(runAddress);
         for (; index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < runEnd; index++)
@@ -2555,6 +3168,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _bdaFallbackAddress?.Dispose();
         _gds.Dispose();
         _faults.Dispose();
+        _hostImports?.Dispose();
     }
 
     // False only when the store closed and its drain failed; the caller then declines the fault.
@@ -3463,7 +4077,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 foreach (var range in _gpuModifiedRanges.GetOverlappingRanges(address, bytes))
                 {
-                    copies.Add(new DownloadPiece(buffer, buffer.Offset(range.Address), range.Address, range.Size));
+                    CollectDownloadPieces(buffer, range.Address, range.Size, copies, "readback window");
                 }
             });
         return copies;
@@ -3480,9 +4094,105 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 foreach (var range in _gpuModifiedRanges.GetOverlappingRanges(address, bytes))
                 {
-                    copies.Add(new DownloadPiece(buffer, buffer.Offset(range.Address), range.Address, range.Size));
+                    CollectDownloadPieces(buffer, range.Address, range.Size, copies, operation);
                 }
             });
+    }
+
+    // Diagnostic for the zero-copy bring-up: a download piece must never cover a page whose copy the
+    // skipped sweep uploads may have left stale, that is a page still pointing into the import or one
+    // the CPU wrote more recently than its last upload.
+    private void TraceDownloadSuspects(DownloadPiece piece, string operation)
+    {
+        if (!_zeroCopyDiag)
+        {
+            return;
+        }
+
+        var importPointed = false;
+        for (var page = piece.Address & ~(CachingPageSize - 1); page < piece.Address + piece.Size; page += CachingPageSize)
+        {
+            if (!_importPointed.IsCovered(page, CachingPageSize))
+            {
+                continue;
+            }
+
+            importPointed = true;
+            break;
+        }
+
+        var cpuDirty = _tracker.MayHaveCpuDirtyPages(piece.Address, piece.Size);
+        if (importPointed || cpuDirty)
+        {
+            Console.Error.WriteLine(
+                $"[GPU][ZERO_COPY_DIAG] download over stale-copy suspect addr=0x{piece.Address:X} size=0x{piece.Size:X} importPointed={importPointed} cpuDirty={cpuDirty} operation={operation}");
+        }
+    }
+
+    // A download must never publish the copy's bytes over a page whose entry points into the import:
+    // the guest bytes are the newest there, and the copy may hold bytes an earlier upload left stale.
+    // The import-pointed pages of the range are dropped; their copy-side bytes, if any, reach the guest
+    // after the retirement has uploaded the guest bytes and repointed the entries.
+    private void CollectDownloadPieces(GpuBuffer buffer, ulong address, ulong size, List<DownloadPiece> pieces,
+        string operation)
+    {
+        if (!_zeroCopyReads)
+        {
+            var whole = new DownloadPiece(buffer, buffer.Offset(address), address, size);
+            TraceDownloadSuspects(whole, operation);
+            pieces.Add(whole);
+            return;
+        }
+
+        var end = address + size;
+        var runStart = 0UL;
+        var runEnd = 0UL;
+        var runImported = false;
+        var hasRun = false;
+        for (var page = address & ~(CachingPageSize - 1); page < end; page += CachingPageSize)
+        {
+            var importPointed = _importPointed.IsCovered(page, CachingPageSize);
+            var pageStart = Math.Max(page, address);
+            var pageEnd = Math.Min(end, page + CachingPageSize);
+            if (hasRun && importPointed == runImported && pageStart == runEnd)
+            {
+                runEnd = pageEnd;
+                continue;
+            }
+
+            AppendRun();
+            runStart = pageStart;
+            runEnd = pageEnd;
+            runImported = importPointed;
+            hasRun = true;
+        }
+
+        AppendRun();
+
+        void AppendRun()
+        {
+            if (!hasRun)
+            {
+                return;
+            }
+
+            hasRun = false;
+            if (runImported)
+            {
+                if (_zeroCopyDiag)
+                {
+                    var recorded = _gpuModifiedRanges.Overlaps(runStart, runEnd - runStart);
+                    Console.Error.WriteLine(
+                        $"[GPU][ZERO_COPY_DIAG] download skips import-pointed pages addr=0x{runStart:X} size=0x{runEnd - runStart:X} operation={operation} recordedStoreBytes={recorded}");
+                }
+
+                return;
+            }
+
+            var piece = new DownloadPiece(buffer, buffer.Offset(runStart), runStart, runEnd - runStart);
+            TraceDownloadSuspects(piece, operation);
+            pieces.Add(piece);
+        }
     }
 
     private void ReleaseDownloaded(ResourceSlotIdentifier bufferIdentifier)
@@ -3557,13 +4267,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             }
 
             _sparseTable?.Cover(first * sizeof(ulong), sizePages * sizeof(ulong));
-            var addresses = new ulong[sizePages];
-            for (ulong page = 0; page < sizePages; page++)
-            {
-                addresses[page] = buffer.DeviceAddressOf(buffer.RangeBegin + (page << CachingPageBits));
-            }
-
-            WriteDataBuffer(_bdaPageTable, first * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
+            WritePageTableEntries(first, sizePages, first, buffer);
         }
         else
         {
@@ -3572,6 +4276,299 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             buffer.CacheIdentifier = ResourceSlotIdentifier.Invalid;
             _unregistrations++;
             _bdaPageTable.Fill(first * sizeof(ulong), sizePages * sizeof(ulong), 0);
+            _importPointed.Set(buffer.CpuAddress, buffer.Size, false);
+        }
+    }
+
+    // Writes the page-table entries of a page run. A page whose guest memory is imported and whose
+    // device copy holds no newer bytes points into the import: device-address loads and stores then
+    // reach the guest bytes in place. A page the copy is authoritative for (GPU-dirty) keeps pointing
+    // into the copy, as without imports. A device-address store the write scan has not listed yet sits
+    // in its page's copy with no tracker bit set, so an import entry written before the scan completes
+    // would serve guest bytes older than the store and strand the copy's bytes; the flip waits for the
+    // scan. Binding stores are covered from the bind, which marks their range GPU-written.
+    private void WritePageTableEntries(ulong firstPage, ulong pages, ulong ownerFirstPage, GpuBuffer buffer)
+    {
+        var unpublishedWrites = _faults.HasUnpublishedWrites;
+        var addresses = new ulong[pages];
+        for (ulong page = 0; page < pages; page++)
+        {
+            var absolutePage = firstPage + page;
+            var pageAddress = absolutePage << PageOwnerTable.PageBits;
+            ulong address;
+            if (_zeroCopyReads &&
+                !unpublishedWrites &&
+                !_tracker.MayHaveGpuDirtyPages(pageAddress, CachingPageSize) &&
+                _hostImports!.TryGetImport(pageAddress, CachingPageSize, out var importBase, out var importAddress))
+            {
+                address = importAddress;
+                _importPointed.Set(pageAddress, CachingPageSize, true);
+            }
+            else
+            {
+                address = buffer.DeviceAddressOf(buffer.RangeBegin) + ((absolutePage - ownerFirstPage) << CachingPageBits);
+                if (_zeroCopyReads && _importPointed.IsCovered(pageAddress, CachingPageSize))
+                {
+                    // The sweeps left this page's CPU-dirty bits alone while it pointed into the import; the
+                    // copy now serves device-address reads, so the next sweep must see those bits again.
+                    _importPointed.Set(pageAddress, CachingPageSize, false);
+                    _tracker.JournalCpuDirtyRange(pageAddress, CachingPageSize);
+                }
+                else
+                {
+                    _importPointed.Set(pageAddress, CachingPageSize, false);
+                }
+            }
+
+            addresses[page] = address;
+        }
+
+        WriteDataBuffer(_bdaPageTable, firstPage * sizeof(ulong), MemoryMarshal.AsBytes<ulong>(addresses));
+    }
+
+    // A copy-authoritative write (a binding store, a speculative publish) lands in the device copy, so
+    // entries still pointing into guest memory would read stale bytes. Their invalidation is deferred
+    // to the render thread's next BDA preparation: the dispatch that wrote through the binding is
+    // already recorded, and the next BDA read belongs to a later dispatch.
+    internal void InvalidateImportEntries(ulong address, ulong size)
+    {
+        if (!_zeroCopyReads || size == 0)
+        {
+            return;
+        }
+
+        lock (_importInvalidationGate)
+        {
+            _pendingImportInvalidations.Add((address, size));
+        }
+    }
+
+    // Test hook: whether the range's page-table entries point into imported guest memory.
+    internal bool ImportPointedForTest(ulong address, ulong size) =>
+        _zeroCopyReads && _importPointed.IsCovered(address, size);
+
+    // Diagnostic for fatal command-stream parse failures: the zero-copy state of the range's pages,
+    // reached from the packet interpreter through a static hook because the stream hosts wrap the cache.
+    private static GuestBufferCache? _fatalStateCache;
+    internal static string DescribeGuestRangeForFatal(ulong address, ulong size) =>
+        _fatalStateCache?.DescribeGuestRangeState(address, size) ?? "";
+
+    internal string DescribeGuestRangeState(ulong address, ulong size)
+    {
+        var report = new System.Text.StringBuilder("pages=[");
+        var importPointed = 0;
+        var gpuDirty = 0;
+        var cpuDirty = 0;
+        // Whole caching pages from the one holding the address: a packet's 4-byte range is one page.
+        var firstPage = address & ~(CachingPageSize - 1);
+        var pages = Math.Min((address + Math.Max(size, 1) - firstPage + CachingPageSize - 1) / CachingPageSize, 64UL);
+        for (var index = 0UL; index < pages; index++)
+        {
+            var page = firstPage + index * CachingPageSize;
+            if (_zeroCopyReads && _importPointed.IsCovered(page, CachingPageSize))
+            {
+                importPointed++;
+            }
+
+            if (_tracker.HasGpuDirtyPages(page, CachingPageSize))
+            {
+                gpuDirty++;
+            }
+
+            if (_tracker.MayHaveCpuDirtyPages(page, CachingPageSize))
+            {
+                cpuDirty++;
+            }
+        }
+
+        report.Append($"{pages} importPointed={importPointed} gpuDirty={gpuDirty} cpuDirty={cpuDirty}");
+        if (_zeroCopyReads && _hostImports!.TryGetImport(address & ~(CachingPageSize - 1), CachingPageSize, out var importBase, out _))
+        {
+            report.Append($" importBase=0x{importBase:X}");
+        }
+
+        report.Append($"] registered={IsRegionRegistered(address, Math.Min(size, CachingPageSize))}");
+        report.Append($" gpuModified={_gpuModifiedRanges.Overlaps(address, size)}");
+        report.Append($" unpublishedWrites={_faults.HasUnpublishedWrites}");
+        return report.ToString();
+    }
+
+    // The pages of the range whose entries point into guest memory return to the copy's authority:
+    // clean pages have their guest bytes uploaded over the copy first — the zero-copy sweep skipped
+    // them, and hot pages hold CPU writes no tracker bit shows — then their entries stop pointing
+    // into the import; GPU-dirty pages are repointed to the copy without an upload. Runs on a thread
+    // that records commands.
+    private void RetireImportPointedRange(ulong address, ulong size)
+    {
+        if (!_zeroCopyReads || size == 0)
+        {
+            return;
+        }
+
+        var firstPage = (address & ~(CachingPageSize - 1)) >> PageOwnerTable.PageBits;
+        var lastPage = (address + size - 1) >> PageOwnerTable.PageBits;
+        var runStart = 0UL;
+        var runPages = 0UL;
+        for (var page = firstPage; page <= lastPage; page++)
+        {
+            var pageAddress = page << PageOwnerTable.PageBits;
+            if (_importPointed.IsCovered(pageAddress, CachingPageSize))
+            {
+                if (runPages == 0)
+                {
+                    runStart = page;
+                }
+
+                runPages++;
+                continue;
+            }
+
+            RetireRun();
+        }
+
+        RetireRun();
+
+        void RetireRun()
+        {
+            if (runPages == 0)
+            {
+                return;
+            }
+
+            // The guest bytes are the newest for a clean retired page: any copy-side bytes stranded on
+            // it (a write that landed in the copy while the entry pointed into the import) are
+            // sacrificed — they were invisible to device-address reads anyway — and the upload covers
+            // the hot pages too, whose CPU writes no tracker bit shows. A page the tracker still holds
+            // GPU-dirty is copy-authoritative instead: its copy holds stores or write-back bytes the
+            // guest never received, so it is repointed to the copy without an upload, as the page
+            // table's own policy writes it, and its bytes reach the guest at the next download. The
+            // check and the CPU-dirty transition share one region lock with the concurrent GPU-write
+            // paths, so neither can see a half-finished ownership change. No page is left pointing
+            // into the import while the copy holds bytes the guest lacks: downloads skip such pages,
+            // and a CPU readback would wait on store bytes it can never collect.
+            var retiredStart = 0UL;
+            var retiredPages = 0UL;
+            var copiedStart = 0UL;
+            var copiedPages = 0UL;
+            for (var page = runStart; page < runStart + runPages; page++)
+            {
+                if (!_tracker.TryMarkCpuDirtyIfGpuClean(page << PageOwnerTable.PageBits, CachingPageSize))
+                {
+                    if (retiredPages != 0)
+                    {
+                        RetireRetiredPages();
+                    }
+
+                    if (copiedPages == 0)
+                    {
+                        copiedStart = page;
+                    }
+
+                    copiedPages++;
+                    continue;
+                }
+
+                if (copiedPages != 0)
+                {
+                    RepointCopiedPages();
+                }
+
+                if (retiredPages == 0)
+                {
+                    retiredStart = page;
+                }
+
+                retiredPages++;
+            }
+
+            RetireRetiredPages();
+            RepointCopiedPages();
+
+            void RepointCopiedPages()
+            {
+                if (copiedPages == 0)
+                {
+                    return;
+                }
+
+                var copiedAddress = copiedStart << PageOwnerTable.PageBits;
+                var copiedEnd = copiedAddress + (copiedPages << PageOwnerTable.PageBits);
+                for (var index = _registry.FindFirstOverlappingIndex(copiedAddress);
+                     index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < copiedEnd;
+                     index++)
+                {
+                    var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+                    var start = Math.Max(buffer.CpuAddress, copiedAddress);
+                    var finish = Math.Min(buffer.CpuAddress + buffer.Size, copiedEnd);
+                    if (start >= finish ||
+                        !PageOwnerTable.TryGetPageRange(buffer.RangeBegin, buffer.RangeSize, out var ownerFirst, out _))
+                    {
+                        continue;
+                    }
+
+                    WritePageTableEntries(start >> PageOwnerTable.PageBits,
+                        (finish - start) >> PageOwnerTable.PageBits, ownerFirst, buffer);
+                }
+
+                copiedPages = 0;
+            }
+
+            void RetireRetiredPages()
+            {
+                if (retiredPages == 0)
+                {
+                    return;
+                }
+
+                var retiredAddress = retiredStart << PageOwnerTable.PageBits;
+                var retiredSize = retiredPages << PageOwnerTable.PageBits;
+                var retiredEnd = retiredAddress + retiredSize;
+                for (var index = _registry.FindFirstOverlappingIndex(retiredAddress);
+                     index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < retiredEnd;
+                     index++)
+                {
+                    var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+                    var start = Math.Max(buffer.CpuAddress, retiredAddress);
+                    var finish = Math.Min(buffer.CpuAddress + buffer.Size, retiredEnd);
+                    if (start >= finish)
+                    {
+                        continue;
+                    }
+
+                    _ = SynchronizeBuffer(buffer, start, finish - start, false, false, preserveCpuWriteHotPages: false);
+                }
+
+                _bdaPageTable.Fill(retiredStart * sizeof(ulong), retiredPages * sizeof(ulong), 0);
+                _importPointed.Set(retiredAddress, retiredSize, false);
+                retiredPages = 0;
+            }
+
+            runPages = 0;
+        }
+    }
+
+    private void FlushImportInvalidations()
+    {
+        if (!_zeroCopyReads)
+        {
+            return;
+        }
+
+        (ulong Address, ulong Size)[] pending;
+        lock (_importInvalidationGate)
+        {
+            if (_pendingImportInvalidations.Count == 0)
+            {
+                return;
+            }
+
+            pending = _pendingImportInvalidations.ToArray();
+            _pendingImportInvalidations.Clear();
+        }
+
+        foreach (var (address, size) in pending)
+        {
+            RetireImportPointedRange(address, size);
         }
     }
 

@@ -293,6 +293,14 @@ public sealed class TrackedRegion
         return taken;
     }
 
+    // Takes every CPU-dirty page of the byte range: the caller has delivered their bytes to the device
+    // copy, so the pages pass to the copy's authority. Called under the region lock.
+    public void TakeRangeCpuDirtyPages(ulong address, ulong size)
+    {
+        var (start, end) = GetPageRange(address, size);
+        TakeCpuDirtyPages(new PageMask(_cpuDirty, start, end));
+    }
+
     public void ReturnCpuDirtyPages(in PageMask pages)
     {
         foreach (var (runStart, runEnd) in pages)

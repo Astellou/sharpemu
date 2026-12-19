@@ -332,6 +332,25 @@ public unsafe class GpuBuffer : IDisposable
         return new GpuBuffer(this, handle, offset, size, address);
     }
 
+    // A view of guest memory imported as device memory (HostMemoryImports), which owns the handle and the memory: the
+    // wrapper is never disposed. It is not mapped, so no upload path can write guest bytes through it.
+    internal GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, VkBuffer imported, ulong cpuAddress, ulong size,
+        ulong deviceAddress)
+    {
+        _device = device;
+        _scheduler = scheduler;
+        _handle = imported;
+        _deviceAddress = deviceAddress;
+        CpuAddress = cpuAddress;
+        Size = size;
+        Usage = GpuBufferUsage.DeviceLocal;
+        IsCoherent = true;
+        IsHostImport = true;
+    }
+
+    // A view of guest memory itself (see the constructor above), not a copy of it.
+    public bool IsHostImport { get; }
+
     public VkBuffer Handle => _handle;
 
     public ulong Size { get; }

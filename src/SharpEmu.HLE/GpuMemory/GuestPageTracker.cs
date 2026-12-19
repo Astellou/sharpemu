@@ -449,6 +449,46 @@ public sealed class GuestPageTracker
 
     public void ClearGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: false, create: false);
 
+    // Retires a range whose guest bytes are the newest: marks it CPU-dirty only when no page of it
+    // holds a GPU-dirty bit, with the check and the transition under the same region lock as the
+    // concurrent GPU-write paths, so neither side can observe a half-finished ownership change.
+    // Returns false when a page is GPU-dirty; the caller must keep such ranges pointing into their
+    // import, where downloads skip them and the stale copy stays unpublishable.
+    public bool TryMarkCpuDirtyIfGpuClean(ulong vaddr, ulong size)
+    {
+        RejectUploadCallbackReentry();
+        var clean = true;
+        VisitRegions(vaddr, size, create: true, (region, offset, bytes) =>
+        {
+            using var _ = region.Lock.Hold();
+            if (region.IsModified(WriteOrigin.Gpu, offset, bytes))
+            {
+                clean = false;
+                return false;
+            }
+
+            region.MarkCpuWrite(region.BaseAddress + offset, bytes);
+            return false;
+        });
+        return clean;
+    }
+
+    // Hands the range's pages to the GPU after the caller delivered their CPU bytes to the device
+    // copy: clears the CPU-dirty bits and marks the pages GPU-dirty under one region lock, so a
+    // concurrent CPU write either delivered its bytes before they were copied or re-marks the page
+    // after the flip, as for any write on a GPU-owned page.
+    public void TakeCpuPagesMarkGpuDirty(ulong vaddr, ulong size)
+    {
+        RejectUploadCallbackReentry();
+        VisitRegions(vaddr, size, create: false, (region, offset, bytes) =>
+        {
+            using var _ = region.Lock.Hold();
+            region.TakeRangeCpuDirtyPages(region.BaseAddress + offset, bytes);
+            region.ChangeState(WriteOrigin.Gpu, enable: true, region.BaseAddress + offset, bytes);
+            return false;
+        });
+    }
+
     // True when every page of the range has a region, so the range is under tracking.
     public bool HasRegion(ulong vaddr, ulong size)
     {

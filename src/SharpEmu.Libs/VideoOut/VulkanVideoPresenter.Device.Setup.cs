@@ -1428,6 +1428,23 @@ internal static unsafe partial class VulkanVideoPresenter
             _bindlessHeapSupported = BindlessHeapSupported(in vulkan12Features, supportsNullDescriptor);
             _nonUniformSampledImageIndexing = _bindlessHeapSupported;
             var supportsRobustness2 = supportsRobustImageAccess2 || supportsNullDescriptor;
+            var zeroCopyReads = string.Equals(
+                Environment.GetEnvironmentVariable("SHARPEMU_ZERO_COPY_READS"), "1", StringComparison.Ordinal);
+            ulong minImportedHostPointerAlignment = 0;
+            if (zeroCopyReads && IsDeviceExtensionAvailable("VK_EXT_external_memory_host"))
+            {
+                var hostProperties = new PhysicalDeviceExternalMemoryHostPropertiesEXT
+                {
+                    SType = StructureType.PhysicalDeviceExternalMemoryHostPropertiesExt,
+                };
+                var hostChain = new PhysicalDeviceProperties2
+                {
+                    SType = StructureType.PhysicalDeviceProperties2,
+                    PNext = &hostProperties,
+                };
+                _vk.GetPhysicalDeviceProperties2(_physicalDevice, &hostChain);
+                minImportedHostPointerAlignment = hostProperties.MinImportedHostPointerAlignment;
+            }
             _canRequireComputeSubgroup32 &= vulkan13Features.SubgroupSizeControl;
             _canRequireComputeSubgroup64 &= vulkan13Features.SubgroupSizeControl;
             SetSharedInt64AtomicsCapability(supportsSharedInt64Atomics);
@@ -1517,6 +1534,9 @@ internal static unsafe partial class VulkanVideoPresenter
             var enableCheckpoints = SharpEmu.Libs.Gpu.Vulkan.GpuHangReport.Enabled && IsDeviceExtensionAvailable(DeviceCheckpointsExtensionName);
             var deviceCheckpointsExtension = (byte*)SilkMarshal.StringToPtr(DeviceCheckpointsExtensionName);
             var deviceFaultEnabled = false;
+            var externalHostExtension = minImportedHostPointerAlignment != 0
+                ? (byte*)SilkMarshal.StringToPtr("VK_EXT_external_memory_host")
+                : null;
             var streamlineDeviceExtensions = _streamline?.DeviceExtensions ?? [];
             var dynamicExtensionPointers = new List<nint>();
             try
@@ -1633,6 +1653,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (supportsRobustness2)
                 {
                     extensions[extensionCount++] = robustness2Extension;
+                }
+
+                if (externalHostExtension is not null)
+                {
+                    extensions[extensionCount++] = externalHostExtension;
                 }
 
                 if (IsDeviceExtensionAvailable(PortabilitySubsetExtensionName))
@@ -2011,6 +2036,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)graphicsPipelineLibraryExtension);
                 SilkMarshal.Free((nint)deviceFaultExtension);
                 SilkMarshal.Free((nint)deviceCheckpointsExtension);
+                if (externalHostExtension is not null)
+                    SilkMarshal.Free((nint)externalHostExtension);
                 SilkMarshal.Free((nint)robustness2Extension);
                 SilkMarshal.Free((nint)portabilitySubsetExtension);
                 SilkMarshal.Free((nint)colorWriteEnableExtension);
@@ -2039,6 +2066,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 ImageViewMinLodSupported = _supportsImageViewMinLod,
                 SamplerFilterMinmaxSupported = _supportsSamplerFilterMinmax,
                 MemoryBudgetSupported = useMemoryBudget,
+                ExternalHostMemorySupported = externalHostExtension is not null,
+                MinImportedHostPointerAlignment = minImportedHostPointerAlignment != 0
+                    ? Math.Max(minImportedHostPointerAlignment, 1)
+                    : 1,
                 SparseQueueFamily = _queueFamilyIndex,
                 SparseQueue = sparseTable ? _queue : default,
             };

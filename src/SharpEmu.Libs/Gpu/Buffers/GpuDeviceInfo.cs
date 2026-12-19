@@ -178,6 +178,10 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     public uint MaxComputeSharedMemoryBytes { get; }
     public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }
 
+    // VK_EXT_external_memory_host: guest memory imports read as device memory.
+    public bool ExternalHostMemorySupported { get; init; }
+    public ulong MinImportedHostPointerAlignment { get; init; } = 1;
+
     public uint MemoryTypeCount => _memoryProperties.MemoryTypeCount;
 
     public int LiveAllocations => Volatile.Read(ref _liveAllocations);

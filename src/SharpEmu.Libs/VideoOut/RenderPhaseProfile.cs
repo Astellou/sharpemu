@@ -602,6 +602,10 @@ internal static class RenderPhaseProfile
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakeCpuKernelReport());
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter.TakePredicationReport());
         Console.Error.WriteLine(VulkanVideoPresenter.TakeSliceReport());
+        if (SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.TakeImportRefreshReport() is { } importRefreshReport)
+        {
+            Console.Error.WriteLine(importRefreshReport);
+        }
         Console.Error.WriteLine(VulkanVideoPresenter.TakeStagePreparationReport());
         Console.Error.WriteLine(SharpEmu.Libs.Gpu.Buffers.ContentUploadArena.TakeReport());
         ReportResolveWorker(seconds, frames);

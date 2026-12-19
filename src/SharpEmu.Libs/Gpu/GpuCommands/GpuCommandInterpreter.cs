@@ -441,7 +441,7 @@ public sealed partial class GpuCommandInterpreter
             var length = PacketHeader.Length(header);
             if (length > remaining)
             {
-                throw _host.Fatal($"The packet is longer than the buffer: offset=0x{offset:X5} header=0x{header:X8} length={length} remaining={remaining} address=0x{packetAddress:X16}.");
+                throw _host.Fatal($"The packet is longer than the buffer: offset=0x{offset:X5} header=0x{header:X8} length={length} remaining={remaining} address=0x{packetAddress:X16} {Buffers.GuestBufferCache.DescribeGuestRangeForFatal(packetAddress, sizeof(uint))}.");
             }
 
             if (PacketHeader.IsPredicated(header) && PredicateSkip)
@@ -466,7 +466,7 @@ public sealed partial class GpuCommandInterpreter
             if (handler is null)
             {
                 DumpUnknownPacket(cursor, offset);
-                throw _host.Fatal($"The packet opcode is unknown: offset=0x{offset:X5} header=0x{header:X8} opcode=0x{opcode:X2} address=0x{packetAddress:X16}.");
+                throw _host.Fatal($"The packet opcode is unknown: offset=0x{offset:X5} header=0x{header:X8} opcode=0x{opcode:X2} address=0x{packetAddress:X16} {Buffers.GuestBufferCache.DescribeGuestRangeForFatal(packetAddress, sizeof(uint))}.");
             }
 
             ReadOnlySpan<uint> payload;

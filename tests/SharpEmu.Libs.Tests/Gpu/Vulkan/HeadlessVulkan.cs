@@ -166,7 +166,13 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     {
         MemoryBudgetSupported = MemoryBudgetSupported, StorageImageMultisampleSupported = StorageImageMultisample,
         SamplerFilterMinmaxSupported = SamplerFilterMinmax,
+        ExternalHostMemorySupported = ExternalHostMemoryEnabled,
+        MinImportedHostPointerAlignment = ExternalHostMemoryEnabled ? ExternalHostPointerAlignment : 1,
     };
+
+    // Set by Create when it enabled VK_EXT_external_memory_host.
+    internal bool ExternalHostMemoryEnabled { get; set; }
+    internal ulong ExternalHostPointerAlignment { get; set; } = 1;
 
     public string DeviceName
     {
@@ -636,6 +642,29 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             extensionNames.Add(GpuResidency.PriorityExtension);
             extensionNames.Add(GpuResidency.PageableExtension);
         }
+        // The zero-copy tests import guest memory as device memory; like the presenter's device, the
+        // extension is enabled only when the feature is requested.
+        ulong minImportedHostPointerAlignment = 0;
+        if (SharpEmu.Libs.Gpu.Buffers.HostMemoryImports.Requested &&
+            HasDeviceExtensions(vk, physical, ["VK_EXT_external_memory_host"]))
+        {
+            var hostProperties = new PhysicalDeviceExternalMemoryHostPropertiesEXT
+            {
+                SType = StructureType.PhysicalDeviceExternalMemoryHostPropertiesExt,
+            };
+            var hostChain = new PhysicalDeviceProperties2
+            {
+                SType = StructureType.PhysicalDeviceProperties2,
+                PNext = &hostProperties,
+            };
+            vk.GetPhysicalDeviceProperties2(physical, &hostChain);
+            minImportedHostPointerAlignment = hostProperties.MinImportedHostPointerAlignment;
+            if (minImportedHostPointerAlignment != 0)
+            {
+                extensionNames.Add("VK_EXT_external_memory_host");
+            }
+        }
+
         var binary = new PhysicalDevicePipelineBinaryFeaturesKHR { SType = StructureType.PhysicalDevicePipelineBinaryFeaturesKhr };
         var maintenance = new PhysicalDeviceMaintenance5FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance5FeaturesKhr, PNext = &binary };
         if (pipelineBinaries)
@@ -684,6 +713,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         {
             ReadbackQueue = readbackQueue,
             MemoryBudgetSupported = useMemoryBudget,
+            ExternalHostMemoryEnabled = minImportedHostPointerAlignment != 0,
+            ExternalHostPointerAlignment = minImportedHostPointerAlignment != 0 ? Math.Max(minImportedHostPointerAlignment, 1) : 1,
             SupportsFragmentShaderBarycentric = barycentric,
             SupportsStencilExport = useStencilExport,
             SupportsFillRectangle = fillRectangle,
