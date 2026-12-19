@@ -174,9 +174,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static ulong FeedbackBytes => (ulong)BindlessHeap.FeedbackWords * sizeof(uint);
 
-        // What each copy reads back: the mark bitsets and the request flag after them. The element classes and descriptor rows
-        // after the flag are the host's own; the request words after them are read back too, by the copy after one that saw the flag.
-        private static ulong MarkBytes => ((ulong)BindlessHeap.RequestFlagWord + 1) * sizeof(uint);
+        // What each copy reads back: the mark bitsets, the request flag after them, the wild-key words and the wild-key
+        // source addresses. The element classes and descriptor rows after those are the host's own; the request words after
+        // them are read back too, by the copy after one that saw the flag.
+        private static ulong MarkBytes =>
+            ((ulong)BindlessHeap.AddressWordBase + BindlessHeap.AddressWords) * sizeof(uint);
 
         private static ulong RequestOffset => (ulong)BindlessHeap.ImageRequestWordBase * sizeof(uint);
 
@@ -306,6 +308,13 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool[]? _heapFeedbackRequests;
         // A shader raised the request flag; the next copy that starts is to hold the request words.
         private bool _heapRequestsWanted;
+
+        // The largest key a wild heap read used, per table: the scratch value the shader's key read kept, with the guest
+        // address that read was served from.
+        private uint _wildImageKey;
+        private uint _wildSamplerKey;
+        private ulong _wildImageAddress;
+        private ulong _wildSamplerAddress;
 
         // The records of a view are resolved before the first draw that names it, and a record the guest writes a T# into
         // (a texture it streamed in, usually for a draw that comes soon) before the next frame's first draw that names its
@@ -735,6 +744,23 @@ internal static unsafe partial class VulkanVideoPresenter
         internal void WriteHeapViews(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words)
         {
             EnsureBindlessHeap();
+            if (HeapTableDiag && (++_heapTableDiagCalls == 1 || _heapTableDiagCalls % 10000 == 0))
+            {
+                foreach (var candidate in heaps)
+                {
+                    if (candidate.Base == 0)
+                    {
+                        continue;
+                    }
+
+                    Console.Error.WriteLine(
+                        $"[GPU][INFO][HEAP_TABLE_DIAG] call={_heapTableDiagCalls} sampler={candidate.Sampler} heap=0x{candidate.Base:X16} stride={candidate.Stride} " +
+                        $"records={candidate.Records} descriptorBytes={candidate.DescriptorBytes} " +
+                        DescribeHeapTableContent(candidate.Base, (ulong)candidate.Records * candidate.Stride) +
+                        GuestBufferCache.DiffBackingAgainstGuestForFatal(candidate.Base, (ulong)candidate.Records * candidate.Stride, 24));
+                }
+            }
+
             var tick = _scheduler.CurrentTick;
             var completed = _scheduler.CompletedTick;
             var frame = Volatile.Read(ref _guestFlipVersionSequence);
@@ -1350,6 +1376,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Takes the marks of the completed copies in the order they started, then starts another copy when a slot is free
         // and the last one started at least HeapFeedbackCopyInterval ago.
+        // The 64-bit key source address the two feedback words of one table hold.
+        private static ulong ReadFeedbackAddress(ReadOnlySpan<uint> feedbackWords, int table) =>
+            feedbackWords[(int)BindlessHeap.AddressWordBase + table * 2] |
+            ((ulong)feedbackWords[(int)BindlessHeap.AddressWordBase + table * 2 + 1] << 32);
+
         private void PollHeapFeedback()
         {
             if (_heapFeedbackReadbacks is not { } readbacks || _heapFeedbackStates is not { } states || _heapFeedbackOrder is not { } order ||
@@ -1368,7 +1399,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 // has been resolved.
                 var feedbackWords = MemoryMarshal.Cast<byte, uint>(completed.Mapped[..(int)MarkBytes]);
                 ResolveMarkedRecords(feedbackWords[..(int)BindlessHeap.MarkWords]);
+                if (HeapTableDiag && (++_heapMarkDiagCalls == 1 || _heapMarkDiagCalls % 500 == 0))
+                {
+                    Console.Error.WriteLine($"[GPU][INFO][HEAP_MARK_DIAG] poll={_heapMarkDiagCalls} {DescribeHeapMarks(feedbackWords[..(int)BindlessHeap.MarkWords])}");
+                }
+
                 _heapRequestsWanted |= feedbackWords[(int)BindlessHeap.RequestFlagWord] != 0;
+                _wildImageKey = Math.Max(_wildImageKey, feedbackWords[(int)BindlessHeap.KeyWordBase]);
+                _wildSamplerKey = Math.Max(_wildSamplerKey, feedbackWords[(int)BindlessHeap.KeyWordBase + 1]);
+                _wildImageAddress = Math.Max(_wildImageAddress, ReadFeedbackAddress(feedbackWords, 0));
+                _wildSamplerAddress = Math.Max(_wildSamplerAddress, ReadFeedbackAddress(feedbackWords, 1));
                 if (_heapFeedbackRequests![slot])
                 {
                     completed.Invalidate(MarkBytes, RequestBytes);
@@ -1415,6 +1455,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     AccessFlags.HostReadBit);
                 feedback.Fill(RequestOffset, RequestBytes, 0);
                 feedback.Fill((ulong)BindlessHeap.RequestFlagWord * sizeof(uint), sizeof(uint), 0);
+                feedback.Fill((ulong)BindlessHeap.KeyWordBase * sizeof(uint), (BindlessHeap.KeyWords + BindlessHeap.AddressWords) * sizeof(uint), 0);
             }
 
             _scheduler.QueueCompletionAction(completions[free]!);
@@ -1442,9 +1483,162 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         Console.Error.WriteLine(
                             $"[GPU][INFO] Heap view grows on demand: view=0x{region.Demand:X16} heap=0x{region.Heap.Base:X16} records={region.View.Records}->{requests[word]}");
+                        ReportWildHeapRequest(table, region, requests[word]);
                     }
                 }
             }
+        }
+
+        // A request far beyond the largest heap a view can hold names a record whose byte offset in the heap V#
+        // is not heap data the host mapped: the shader's key read a foreign word. The record's guest bytes say
+        // whether the game wrote a descriptor there (the view's field mapping is wrong) or nothing (its bytes
+        // never arrived). Never throws: the read reports failure in the dump.
+        private void ReportWildHeapRequest(int table, BindlessHeapViewTable.Region region, uint requested)
+        {
+            if (requested <= BindlessHeap.CallRecordFirstIndex)
+            {
+                return;
+            }
+
+            var record = requested - 1;
+            var address = region.View.DescriptorAddress(region.Heap, record);
+            var bytes = (int)region.Heap.DescriptorBytes;
+            Span<byte> descriptor = stackalloc byte[32];
+            Span<byte> header = stackalloc byte[16];
+            var descriptorRead = _guestMemory.TryRead(address, descriptor[..bytes]);
+            var headerRead = _guestMemory.TryRead(region.Heap.Base, header);
+            // Whether record 0 holds anything: a heap whose base and first record read as zeros has no
+            // descriptor data at all, which points at the game's heap writes not having reached the
+            // memory this read sees, rather than at a wrong field mapping.
+            Span<byte> first = stackalloc byte[32];
+            var firstRead = _guestMemory.TryRead(region.View.DescriptorAddress(region.Heap, 0), first[..bytes]);
+            var keyAddress = table == 0 ? _wildImageAddress : _wildSamplerAddress;
+            Span<byte> keySource = stackalloc byte[64];
+            var keySourceRead = keyAddress != 0 && _guestMemory.TryRead(keyAddress & ~7UL, keySource);
+            Console.Error.WriteLine(
+                $"[GPU][INFO][WILD_HEAP_REQUEST] table={table} heap=0x{region.Heap.Base:X16} stride={region.Heap.Stride} " +
+                $"record=0x{record:X} address=0x{address:X16} read={descriptorRead} " +
+                $"bytes={(descriptorRead ? Convert.ToHexString(descriptor[..bytes]) : "unreadable")} " +
+                $"heapHeader={(headerRead ? Convert.ToHexString(header) : "unreadable")} " +
+                $"record0={(firstRead ? Convert.ToHexString(first[..bytes]) : "unreadable")} " +
+                $"wildKey={(table == 0 ? _wildImageKey : _wildSamplerKey):X} " +
+                $"keyAddress=0x{keyAddress:X16} " +
+                $"keySource={(keySourceRead ? Convert.ToHexString(keySource) : "unreadable")} " +
+                $"keyBacking={(keyAddress != 0 && keySourceRead ? GuestBufferCache.DescribeBackingRangeForFatal(keyAddress & ~7UL, 64) : "-")} " +
+                $"backing={GuestBufferCache.DescribeBackingRangeForFatal(address, bytes)} " +
+                DescribeHeapTableContent(region.Heap.Base, (ulong)region.Heap.Records * region.Heap.Stride) +
+                $"{GuestBufferCache.DescribeGuestRangeForFatal(region.Heap.Base, 4 * 1024 * 1024)}");
+            ScanGuestMemoryForWildKeys();
+        }
+
+        // One-shot diagnostic for the wild key scratch reports (SHARPEMU_ZERO_COPY_DIAG=1): asks the
+        // buffer cache to scan the guest bytes of its registered pages for the reported values, since
+        // the scratch read goes through a registered binding. A hit names the range whose guest
+        // content the scratch binding actually serves.
+        private static readonly bool WildKeyScanEnabled =
+            string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_ZERO_COPY_DIAG"), "1", StringComparison.Ordinal);
+        private bool _wildKeyScanDone;
+
+        private static readonly bool HeapTableDiag = WildKeyScanEnabled;
+        private static int _heapTableDiagCalls;
+        private static int _heapMarkDiagCalls;
+
+        // The elements the shaders actually read this poll: per row (image classes, then samplers) the set-bit
+        // count, and the largest set element overall. A dev-only element far past Capacity names the wild key.
+        // The guest bytes of a heap table, summarized: the count of nonzero 32-bit words over the table's
+        // first 256 KiB and the offset and value of its first three nonzero words. A table whose guest
+        // words vanish between runs names when the game's heap writes stopped being visible.
+        private string DescribeHeapTableContent(ulong baseAddress, ulong bytes)
+        {
+            var span = Math.Min(bytes, 256UL * 1024UL);
+            var words = (int)(span / sizeof(uint));
+            uint[] data = new uint[words];
+            if (!_guestMemory.TryRead(baseAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(data.AsSpan())))
+            {
+                return "content=unreadable ";
+            }
+
+            var nonzero = 0;
+            (ulong Offset, uint Word)[] first = new (ulong, uint)[3];
+            for (var index = 0; index < words; index++)
+            {
+                if (data[index] == 0)
+                {
+                    continue;
+                }
+
+                if (nonzero < first.Length)
+                {
+                    first[nonzero] = ((ulong)index * sizeof(uint), data[index]);
+                }
+
+                nonzero++;
+            }
+
+            var samples = string.Join(string.Empty, System.Linq.Enumerable.Take(first, nonzero)
+                .Select(sample => $" sample@0x{sample.Offset:X}=0x{sample.Word:X8}"));
+            return $"content=nonzero {nonzero}/{words}{samples} ";
+        }
+
+        private static string DescribeHeapMarks(ReadOnlySpan<uint> marked)
+        {
+            var perRow = (int)BindlessHeap.FeedbackWordsPerArray;
+            var rows = marked.Length / perRow;
+            var total = 0;
+            uint maxImage = 0;
+            uint maxSampler = 0;
+            var summary = new System.Text.StringBuilder();
+            for (var row = 0; row < rows; row++)
+            {
+                var count = 0;
+                uint max = 0;
+                for (var w = 0; w < perRow; w++)
+                {
+                    var word = marked[row * perRow + w];
+                    if (word == 0)
+                    {
+                        continue;
+                    }
+
+                    count += System.Numerics.BitOperations.PopCount(word);
+                    max = Math.Max(max, (uint)(w * 32 + 31 - System.Numerics.BitOperations.LeadingZeroCount(word)));
+                }
+
+                if (count == 0)
+                {
+                    continue;
+                }
+
+                total += count;
+                if (row < BindlessHeap.ImageKinds.Length)
+                {
+                    maxImage = Math.Max(maxImage, max);
+                }
+                else
+                {
+                    maxSampler = Math.Max(maxSampler, max);
+                }
+
+                if (summary.Length < 400)
+                {
+                    summary.Append($" r{row}={count}@<={max}");
+                }
+            }
+
+            return $"marked={total} maxImageElement={maxImage} maxSamplerElement={maxSampler}{summary}";
+        }
+
+        private void ScanGuestMemoryForWildKeys()
+        {
+            if (!WildKeyScanEnabled || _wildKeyScanDone || (_wildImageKey == 0 && _wildSamplerKey == 0))
+            {
+                return;
+            }
+
+            _wildKeyScanDone = true;
+            Console.Error.WriteLine(
+                $"[GPU][INFO][WILD_KEY_SOURCE] imageKey=0x{_wildImageKey:X} samplerKey=0x{_wildSamplerKey:X} " +
+                GuestBufferCache.ScanRegisteredBuffersForWildKeys(_wildImageKey, _wildSamplerKey));
         }
 
         private void ResolveMarkedRecords(ReadOnlySpan<uint> marked)

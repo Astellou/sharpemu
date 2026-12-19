@@ -76,8 +76,20 @@ public static class BindlessHeap
     // the request words only when there is one.
     public static uint RequestFlagWord => MarkWords;
 
-    // The element classes (ClassCode), after the request flag.
-    public static uint ClassWordBase => RequestFlagWord + 1;
+    // The largest key a shader's wild read used, per table (image, then sampler): a diagnostic the host reads back with the
+    // marks, since the request words carry only the record the key's offset named.
+    public static uint KeyWordBase => RequestFlagWord + 1;
+
+    public const uint KeyWords = 2;
+
+    // The guest address each table's key scratch was loaded from (low, then high, per table): a diagnostic
+    // that names the word the shader's key read actually served.
+    public static uint AddressWordBase => KeyWordBase + KeyWords;
+
+    public const uint AddressWords = 4;
+
+    // The element classes (ClassCode), after the key words.
+    public static uint ClassWordBase => AddressWordBase + AddressWords;
 
     // Each logical array has a row of physical descriptor indices after the class words.
     // Physical element zero in both descriptor arrays stays null.

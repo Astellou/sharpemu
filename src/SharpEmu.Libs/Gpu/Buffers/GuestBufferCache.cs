@@ -4353,6 +4353,152 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal static string DescribeGuestRangeForFatal(ulong address, ulong size) =>
         _fatalStateCache?.DescribeGuestRangeState(address, size) ?? "";
 
+    // One-shot diagnostic companion to the guest dump in a wild report: the same bytes as the host
+    // copy that backs the device-address binding. A difference against the guest dump names a
+    // host-only patch or a missing upload at the exact word the wild key came from.
+    internal static string DescribeBackingRangeForFatal(ulong address, int bytes) =>
+        _fatalStateCache is not { } cache ? "unavailable" : cache.DescribeBackingRange(address, bytes);
+
+    private string DescribeBackingRange(ulong address, int bytes)
+    {
+        var capped = Math.Min(bytes, 64);
+        Span<byte> data = stackalloc byte[capped];
+        return _backing.TryReadBacking(address, data)
+            ? Convert.ToHexString(data)
+            : "unreadable";
+    }
+
+    // One-shot diagnostic companion (SHARPEMU_ZERO_COPY_DIAG=1): word-compares the host copy against
+    // the live guest bytes over a heap table range. A stale copy (base) shows against the game's live
+    // descriptors (dev) without touching the shader, which the AMD compiler rejects.
+    internal static string DiffBackingAgainstGuestForFatal(ulong address, ulong size, int maxDiffs) =>
+        _fatalStateCache is not { } cache ? "unavailable" : cache.DiffBackingAgainstGuest(address, size, maxDiffs);
+
+    private string DiffBackingAgainstGuest(ulong address, ulong size, int maxDiffs)
+    {
+        Span<byte> guest = stackalloc byte[(int)TrackerLayout.PageBytes];
+        Span<byte> backing = stackalloc byte[(int)TrackerLayout.PageBytes];
+        var diffCount = 0;
+        var report = new System.Text.StringBuilder();
+        var end = address + Math.Min(size, 4UL * 1024 * 1024);
+        for (var page = address & ~(TrackerLayout.PageBytes - 1); page < end && diffCount <= maxDiffs; page += TrackerLayout.PageBytes)
+        {
+            if (!_guest.TryRead(page, guest) || !_backing.TryReadBacking(page, backing))
+            {
+                report.Append($" unreadable@0x{page:X};");
+                continue;
+            }
+
+            var guestWords = MemoryMarshal.Cast<byte, uint>(guest);
+            var backingWords = MemoryMarshal.Cast<byte, uint>(backing);
+            for (var w = 0; w < guestWords.Length && diffCount <= maxDiffs; w++)
+            {
+                if (guestWords[w] == backingWords[w])
+                {
+                    continue;
+                }
+
+                diffCount++;
+                report.Append($" diff@0x{page + (ulong)w * sizeof(uint):X} guest=0x{guestWords[w]:X} backing=0x{backingWords[w]:X}");
+            }
+        }
+
+        return $"diffs={diffCount}{report}";
+    }
+
+    // One-shot diagnostic for wild key scratch reports (SHARPEMU_ZERO_COPY_DIAG=1): scans the guest
+    // bytes of every registered buffer page for the values the scratch reported. A hit names the
+    // registered range whose guest content the scratch binding actually serves.
+    internal static string ScanRegisteredBuffersForWildKeys(ulong imageKey, ulong samplerKey) =>
+        _fatalStateCache is not { } cache || imageKey == 0
+            ? "unavailable"
+            : cache.ScanBufferPagesForWildKeys(imageKey, samplerKey);
+
+    private string ScanBufferPagesForWildKeys(ulong imageKey, ulong samplerKey)
+    {
+        var report = new System.Text.StringBuilder();
+        var hitCount = 0;
+        Span<byte> context = stackalloc byte[32];
+        var scannedPages = 0;
+        Span<byte> page = stackalloc byte[(int)TrackerLayout.PageBytes];
+        Span<byte> backingPage = stackalloc byte[(int)TrackerLayout.PageBytes];
+        for (var block = 0UL; block < (ulong)TrackerLayout.BlockCount && hitCount < 48; block++)
+        {
+            if (_bufferPages.BlockAt(block) is not { } state)
+            {
+                continue;
+            }
+
+            foreach (var (start, end) in state.Pages)
+            {
+                var runAddress = block * TrackerLayout.BlockBytes + (ulong)start * TrackerLayout.PageBytes;
+                var runBytes = (ulong)(end - start) * TrackerLayout.PageBytes;
+                for (var offset = 0UL; offset < runBytes && hitCount < 48; offset += TrackerLayout.PageBytes)
+                {
+                    if (!_guest.TryRead(runAddress + offset, page))
+                    {
+                        continue;
+                    }
+
+                    scannedPages++;
+                    var words = MemoryMarshal.Cast<byte, uint>(page);
+                    var pageCompared = false;
+                    for (var w = 0; w < words.Length && hitCount < 48; w++)
+                    {
+                        var value = words[w];
+                        if (value != imageKey && value != samplerKey)
+                        {
+                            continue;
+                        }
+
+                        if (!pageCompared)
+                        {
+                            pageCompared = true;
+                            report.Append(CompareBackingWithGuest(runAddress + offset, page, backingPage));
+                        }
+
+                        var hitAddress = runAddress + offset + (ulong)w * sizeof(uint);
+                        var contextRead = hitAddress >= 16 && _guest.TryRead(hitAddress - 16, context);
+                        report.Append(
+                            $" hit=0x{hitAddress:X} value=0x{value:X} " +
+                            $"context={(contextRead ? Convert.ToHexString(context) : "unreadable")};");
+                        hitCount++;
+                    }
+                }
+            }
+        }
+
+        return $"scanPages={scannedPages} hits={hitCount}{report}";
+    }
+
+    // Compares the host copy that backs the device-address binding against the live guest RAM for
+    // one registered page. Differences name the words the base path serves differently from the
+    // zero-copy path, which is what a wild key consumes.
+    private string CompareBackingWithGuest(ulong pageAddress, ReadOnlySpan<byte> guestBytes, Span<byte> backing)
+    {
+        if (!_backing.TryReadBacking(pageAddress, backing))
+        {
+            return $" backing=unreadable@0x{pageAddress:X};";
+        }
+
+        var guestWords = MemoryMarshal.Cast<byte, uint>(guestBytes);
+        var backingWords = MemoryMarshal.Cast<byte, uint>(backing);
+        var diffCount = 0;
+        var report = new System.Text.StringBuilder();
+        for (var w = 0; w < guestWords.Length && diffCount < 16; w++)
+        {
+            if (guestWords[w] == backingWords[w])
+            {
+                continue;
+            }
+
+            diffCount++;
+            report.Append($" diff@0x{pageAddress + (ulong)w * sizeof(uint):X} guest=0x{guestWords[w]:X} backing=0x{backingWords[w]:X}");
+        }
+
+        return $" backingDiffs={diffCount}{report};";
+    }
+
     internal string DescribeGuestRangeState(ulong address, ulong size)
     {
         var report = new System.Text.StringBuilder("pages=[");

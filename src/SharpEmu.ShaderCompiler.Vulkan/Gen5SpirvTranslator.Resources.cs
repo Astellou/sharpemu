@@ -3010,7 +3010,7 @@ public static partial class Gen5SpirvTranslator
                 _module.AddInstruction(SpirvOp.ISub, _uintType, offset, _module.AddInstruction(SpirvOp.IMul, _uintType, record, stride)), fieldOffset);
             var belowRecords = _module.AddInstruction(SpirvOp.ULessThan, _boolType, record, records);
             var inView = LogicalAnd(atField, belowRecords);
-            ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
+            ReportHeapRecordRequest(sampler, first, record, records, key, LogicalAnd(atField, LogicalNot(belowRecords)));
             return _module.AddInstruction(SpirvOp.Select, _uintType, inView, IAdd(first, record), UInt(BindlessHeap.CallRecordNullIndex));
         }
 
@@ -3019,7 +3019,7 @@ public static partial class Gen5SpirvTranslator
         // guest runs reports, since the idle lanes of a waterfall hold keys nothing reads, and a view without records is the
         // placeholder of a heap the host has no V# for, whose first element belongs to no view. The atomic is conditional, so a
         // read inside its view pays nothing.
-        private void ReportHeapRecordRequest(bool sampler, uint first, uint record, uint records, uint pastView)
+        private void ReportHeapRecordRequest(bool sampler, uint first, uint record, uint records, uint key, uint pastView)
         {
             var feedback = HeapFeedback();
             var exec = _execKnownFull ? 0 : Load(_boolType, _exec);
@@ -3036,6 +3036,8 @@ public static partial class Gen5SpirvTranslator
                     SpirvOp.AtomicUMax, _uintType, BlockWordPointer(feedback, word), UInt(1), UInt(0), IAdd(record, UInt(1)));
                 _module.AddInstruction(
                     SpirvOp.AtomicOr, _uintType, BlockWordPointer(feedback, UInt(BindlessHeap.RequestFlagWord)), UInt(1), UInt(0), UInt(1));
+                _module.AddInstruction(
+                    SpirvOp.AtomicUMax, _uintType, BlockWordPointer(feedback, UInt(BindlessHeap.KeyWordBase + (sampler ? 1u : 0u))), UInt(1), UInt(0), key);
             });
         }
 
