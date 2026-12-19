@@ -142,6 +142,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal Func<long>? PublicationOrdinal { get; set; }
 
+    // A write scan listed device-address stores in this range (render thread): readers that compare guest memory once
+    // per epoch, such as the bindless heap scan, learn that shader stores changed it.
+    internal Action<ulong, ulong>? DeviceAddressWritesPublished { get; set; }
+
     public bool DefersGpuWriteProtection
     {
         get => _tracker.DefersGpuWriteProtection;
@@ -287,6 +291,32 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             var next = Math.Min((page | (CachingPageSize - 1)) + 1, end);
             if (!TrySynchronizeCpuRead(page, next - page, source))
+            {
+                return false;
+            }
+
+            page = next;
+        }
+
+        return true;
+    }
+
+    // TrySynchronizeCpuReadRange for the stores a write scan has already listed: GPU-dirty pages download, and no scan is
+    // recorded or awaited for stores not listed yet. For a reader that learns of later lists through
+    // DeviceAddressWritesPublished and reads the range again then. False only when a download could not complete.
+    public bool TrySynchronizeListedCpuReadRange(ulong address, ulong size, GuestMemoryProfile.ReadbackSource source)
+    {
+        if (!_tracker.MayHaveGpuDirtyPages(address, size))
+        {
+            return true;
+        }
+
+        var end = address + size;
+        for (var page = address; page < end;)
+        {
+            var next = Math.Min((page | (CachingPageSize - 1)) + 1, end);
+            if (_tracker.HasGpuDirtyPages(page, next - page) &&
+                !ReadMemoryOrAwaitShutdown(page, next - page, isWrite: false, source))
             {
                 return false;
             }
@@ -537,6 +567,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void NoteDeviceAddressWrites(ulong address, ulong size)
     {
         if (size == 0) return;
+        DeviceAddressWritesPublished?.Invoke(address, size);
         ConfirmProvisionalWrites(address, size);
         var end = address + size;
         var accepted = new List<GuestSpan>();

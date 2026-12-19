@@ -326,6 +326,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal void NoteHeapMemoryChanged() => _heapMemoryEpoch++;
 
+        // Render thread: a write scan listed shader stores in this range. On the heaps' records they are writes like the
+        // stream's (NoteStreamWrite): the epoch advances, and each view is compared again at its next draw.
+        private void NoteDeviceWritePublished(ulong address, ulong size) => NoteStreamWrite(address, size);
+
         // Render thread: a command write or transfer of the stream landed on these bytes.
         internal void NoteStreamWrite(ulong address, ulong size)
         {
@@ -1016,6 +1020,16 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var bytes = records * size;
+            // The heap's newest bytes may sit in its device copy: stores through copy-pointed entries
+            // publish to guest memory through the write scan, and GPU-dirty pages hold stores the guest
+            // bytes lack. This scan reads guest memory, so it downloads the view's pages a scan listed as
+            // written first; without this, a heap the game wrote through device-address stores fills the
+            // views with stale or zero records and the shaders read wild keys. Stores no scan has listed
+            // yet are not waited for: the scan runs once an epoch, as for the CPU's and the stream's
+            // writes, and the list that names them advances the epoch (NoteDeviceWritePublished), so the
+            // next draw that names the view compares it again.
+            _ = _bufferCache.TrySynchronizeListedCpuReadRange(view.DescriptorAddress(heap, 0), (ulong)bytes,
+                SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead);
             // A contiguous view that keeps its baseline compares the guest's bytes in place: most scans find nothing
             // changed, and copying the whole view first doubled the memory they read.
             if (view.Stride == (uint)size && scan.Words.Length == bytes && SameScanBaseline(scan, heap, view) &&
