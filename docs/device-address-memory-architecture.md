@@ -122,6 +122,14 @@ mark an entire mapped span dirty for a small known range; do not silently lose a
 Required tests include CPU write -> indirect shader read, indirect shader write -> CPU read, indirect write -> image
 read, and unmap/reuse after an indirect write.
 
+Status: the write-scan publication is page-precise on the buffer side (provisional marks at bind, the scan confirms or
+refines) and invalidates memory-copying images at page granularity. The CPU demand-readback path
+(`TrySynchronizeCpuRead`, `DownloadToCpu`) treats the pages of a read that overlaps a registered buffer as GPU-dirty
+while the newest write scan is still pending (`MarkPendingDeviceWrites`): the store's bytes already sit in the backing
+buffer, so the download publishes them instead of reading stale bytes, and CPU-dirty pages keep CPU ownership.
+`GuestBufferDevicePublicationTests` covers the four required transitions; a device store into a GPU-modified image's
+pages still keeps the image's contents (documented in `InvalidateMemoryCopiesFromDeviceWrite`), which remains open.
+
 ### Phase 3: generic raw/scalar lowering
 
 Move eligible raw/scalar reads, then writes and atomics, to the device-address route. Each class needs shader tests,

@@ -743,54 +743,76 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // On the render thread, before the read of a round trip that a command read started: the rest of its command buffer
-        // comes in too, publications first and then the GPU-written bytes, as the reads of its packets would bring them in
-        // one round trip each. A range the guest cannot read is left to those reads.
-        private void SynchronizeCommandSpan(ulong address, ulong size)
+        // On the render thread, before a command read synchronizes: the publications that overlap the read and the rest of
+        // its command buffer complete, and PrepareCpuRead decides what downloads. No write scan is dispatched for the read:
+        // a device-address store no scan has listed yet already sits in the buffer backing its page, and the read treats
+        // that page as GPU-dirty (MarkPendingDeviceWrites), so the download waits only for the page's writer. A scan per
+        // read filled the scan areas and made the render thread wait for the GPU to drain them. A span the guest cannot
+        // read is left to its packets' reads.
+        private void PrepareCommandRead()
         {
-            if (!_guestMemory.CanRead(address, size))
-            {
-                return;
-            }
-
             using var syncScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemorySync);
-            if (HasPendingMemoryPublication(address, size))
+            var spanAddress = _renderReadSpanAddress;
+            var spanBytes = _renderReadSpanBytes;
+            _renderReadSpanReadable = spanBytes != 0 && _guestMemory.CanRead(spanAddress, spanBytes);
+            if (_renderReadSpanReadable && HasPendingMemoryPublication(spanAddress, spanBytes))
             {
-                CompleteOverlappingPublications(address, size);
+                CompleteOverlappingPublications(spanAddress, spanBytes);
             }
 
-            if (_bufferCache.MayHaveGpuDirtyPages(address, size))
+            var size = (ulong)_renderReadLength;
+            if (HasPendingMemoryPublication(_renderReadAddress, size))
             {
-                Interlocked.Increment(ref _commandSpanSyncs);
-                // A failed download leaves the pages GPU-dirty; each read of them then fails as it did before.
-                _ = _bufferCache.TrySynchronizeCpuReadRange(address, size,
+                CompleteOverlappingPublications(_renderReadAddress, size);
+            }
+
+            _renderReadDownloads.Clear();
+            if (_renderReadSpanReadable)
+            {
+                if (_bufferCache.MayHaveGpuDirtyPages(spanAddress, spanBytes))
+                {
+                    Interlocked.Increment(ref _commandSpanSyncs);
+                }
+
+                _bufferCache.PrepareCpuReadRange(spanAddress, spanBytes, _renderReadDownloads,
                     SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+            }
+
+            _renderReadSpanDownloads = _renderReadDownloads.Count;
+            if (_bufferCache.PrepareCpuRead(_renderReadAddress, size,
+                    SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead))
+            {
+                _renderReadDownloads.Add(new SharpEmu.HLE.GpuMemory.GuestSpan(_renderReadAddress, size));
             }
         }
 
-        // The read a round trip runs on the render thread (RunRenderRead). The command thread sets it before it waits for the
-        // round trip and reads the result after, one round trip at a time, so a round trip allocates no buffer or closure.
+        // The read a round trip runs on the render thread when the command thread cannot finish it itself (RunRenderRead).
+        // The command thread sets it before it waits for the round trip and reads the result after, one round trip at a
+        // time, so a round trip allocates no buffer or closure.
         private byte[] _renderReadBuffer = new byte[256];
         private ulong _renderReadAddress;
         private int _renderReadLength;
         private bool _renderReadOperand;
         private ulong _renderReadSpanAddress;
         private ulong _renderReadSpanBytes;
+        private bool _renderReadSpanReadable;
+        // The pages PrepareCommandRead left to download: the command buffer's rest first (_renderReadSpanDownloads of
+        // them), then the read's own range.
+        private readonly List<SharpEmu.HLE.GpuMemory.GuestSpan> _renderReadDownloads = [];
+        private int _renderReadSpanDownloads;
         private bool _renderReadResult;
         private Action? _runRenderRead;
-
+        private Action? _prepareCommandRead;
         private void RunRenderRead()
         {
-            if (_renderReadSpanBytes != 0)
-            {
-                SynchronizeCommandSpan(_renderReadSpanAddress, _renderReadSpanBytes);
-            }
-
             var buffer = _renderReadBuffer.AsSpan(0, _renderReadLength);
             _renderReadResult = _renderReadOperand ? TryReadGuestOperand(_renderReadAddress, buffer) : TryReadGuest(_renderReadAddress, buffer);
         }
 
-        // A read the render thread runs after everything queued before it, for the command thread.
+        // A read after everything queued before it, for the command thread. The render thread runs only what must keep that
+        // order (PrepareCommandRead); the GPU-written bytes then download through the off-queue readback, so this thread
+        // alone waits for the GPU while the render thread goes on recording and submitting. The rest of the command
+        // buffer comes in with the read, as the reads of its packets would bring it in one round trip each.
         private bool ReadOnRenderThread(ulong address, Span<byte> destination, bool operand, RenderReadSource source, bool publication)
         {
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -806,9 +828,46 @@ internal static unsafe partial class VulkanVideoPresenter
             _renderReadSpanBytes = _commandSpanBytes;
             _commandSpanBytes = 0;
             _renderReadResult = false;
-            _commandThread!.Run(_runRenderRead ??= RunRenderRead);
-            var read = _renderReadResult;
-            _renderReadBuffer.AsSpan(0, destination.Length).CopyTo(destination);
+            var thread = _commandThread!;
+            thread.Run(_prepareCommandRead ??= PrepareCommandRead);
+            const SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource commandRead =
+                SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead;
+            var downloaded = true;
+            for (var index = 0; index < _renderReadDownloads.Count; index++)
+            {
+                var span = _renderReadDownloads[index];
+                // A failed download of the command buffer's rest leaves its pages GPU-dirty; each read of them then
+                // fails as it did before. A failed download of the read's own range fails the read.
+                if (!_bufferCache.DownloadForCpuRead(span.Address, span.Size, commandRead))
+                {
+                    if (index >= _renderReadSpanDownloads)
+                    {
+                        downloaded = false;
+                        break;
+                    }
+
+                    while (index + 1 < _renderReadSpanDownloads) index++;
+                }
+            }
+
+            var size = (ulong)destination.Length;
+            bool read;
+            if (!downloaded)
+            {
+                read = false;
+            }
+            else if (HasPendingMemoryPublication(address, size))
+            {
+                // A publication the render thread made since: its read completes it there, as before.
+                thread.Run(_runRenderRead ??= RunRenderRead);
+                read = _renderReadResult;
+                _renderReadBuffer.AsSpan(0, destination.Length).CopyTo(destination);
+            }
+            else
+            {
+                read = _guestMemory.TryRead(address, destination);
+            }
+
             NoteReadRoundTrip(System.Diagnostics.Stopwatch.GetTimestamp() - started, address, source, publication);
             return read;
         }
@@ -852,7 +911,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
             thread.WaitForPendingRange(address, size);
             AwaitPendingGpuWrite(address, size);
-            if (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size))
+            // A store the write scan has not published yet keeps its page clean: the tracker cannot
+            // tell this read the bytes are GPU data, so the unpublished-writes boundary sends the
+            // read through the render thread, which treats the read's pages as GPU-dirty while a store is
+            // unlisted (PrepareCpuRead) and downloads them.
+            if ((_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size)) ||
+                _bufferCache.HasUnpublishedDeviceWrites)
             {
                 return ReadOnRenderThread(address, destination, operand: false, source, publication: false);
             }

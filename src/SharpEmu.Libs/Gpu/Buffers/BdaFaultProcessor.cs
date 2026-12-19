@@ -318,6 +318,27 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     internal void NoteDeviceAddressWriter() => _writeScanRequested = true;
     internal void RequestRefinementScan() => _refinementScanRequested = true;
 
+    // Waits for the write scan in flight and processes its completion, so every device-address store
+    // recorded before this point has marked its pages in the cache. The conservative boundary a CPU
+    // read of memory the GPU may have written obeys before it trusts the tracker's page states.
+    internal void AwaitPendingWriteScan()
+    {
+        if (!ScanPending)
+        {
+            return;
+        }
+
+        var waitTick = LastRecordedScanTick;
+        if (waitTick == 0)
+        {
+            return;
+        }
+
+        _scheduler.Wait(waitTick);
+        _scheduler.RunCompletedOperations();
+        HarvestCompletedScans();
+    }
+
     // Whether the write bitmap has a bit for every page of the range: a store outside it is not listed by any scan.
     internal bool CoversWrites(ulong address, ulong size) =>
         size != 0 && address <= _pageCount * _pageSize && size <= _pageCount * _pageSize - address;

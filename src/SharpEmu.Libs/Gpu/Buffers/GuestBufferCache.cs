@@ -243,8 +243,38 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         TrySynchronizeCpuRead(address, size, GuestMemoryProfile.ReadbackSource.CpuReadSynchronization);
 
     public bool TrySynchronizeCpuRead(ulong address, ulong size, GuestMemoryProfile.ReadbackSource source) =>
-        !_tracker.MayHaveGpuDirtyPages(address, size) ||
-        !_tracker.HasGpuDirtyPages(address, size) ||
+        !PrepareCpuRead(address, size, source) || ReadMemoryOrAwaitShutdown(address, size, isWrite: false, source);
+
+    // The part of a CPU read's synchronization that decides what it downloads; it waits for the write scan in flight and
+    // runs completed GPU operations, so it runs on the GPU queue thread when the read's own thread is another queue
+    // owner. True when GPU-dirty pages remain, which DownloadForCpuRead brings in.
+    public bool PrepareCpuRead(ulong address, ulong size,
+        GuestMemoryProfile.ReadbackSource source = GuestMemoryProfile.ReadbackSource.CpuReadSynchronization)
+    {
+        // A store the newest write scan has not listed yet sits in its page's buffer: the scan in flight
+        // holds that page, so this boundary waits for it before the tracker's states decide anything.
+        _faults.AwaitPendingWriteScan();
+        // A store recorded since the newest scan is not listed by any scan yet: a read of tracked memory records one
+        // and waits for it, so only the pages it lists turn GPU-dirty. A scan that cannot be recorded or whose list
+        // overflowed leaves the writes unpublished, and MarkPendingDeviceWrites keeps every tracked page GPU-dirty.
+        if (_faults.HasUnpublishedWrites && _registry.HasOverlap(address, size))
+        {
+            _faults.ProcessFaultBuffer();
+            _faults.AwaitPendingWriteScan();
+        }
+
+        if (!_tracker.MayHaveGpuDirtyPages(address, size) && !MayHaveUnpublishedDeviceWrite(address, size))
+        {
+            return false;
+        }
+
+        MarkPendingDeviceWrites(address, size);
+        return _tracker.HasGpuDirtyPages(address, size);
+    }
+
+    // Downloads the GPU-dirty pages PrepareCpuRead left. Off the GPU queue thread only the caller waits for the GPU
+    // (ReadMemoryOrAwaitShutdown). False only when a download could not complete.
+    public bool DownloadForCpuRead(ulong address, ulong size, GuestMemoryProfile.ReadbackSource source) =>
         ReadMemoryOrAwaitShutdown(address, size, isWrite: false, source);
 
     // A CPU read of a range that can cover several buffers, such as the rest of a command buffer: each caching page of it
@@ -267,6 +297,24 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
+    // PrepareCpuRead for each caching page of the range (TrySynchronizeCpuReadRange); the pages left to download are
+    // added to downloads.
+    public void PrepareCpuReadRange(ulong address, ulong size, List<GuestSpan> downloads,
+        GuestMemoryProfile.ReadbackSource source = GuestMemoryProfile.ReadbackSource.CpuReadSynchronization)
+    {
+        var end = address + size;
+        for (var page = address; page < end;)
+        {
+            var next = Math.Min((page | (CachingPageSize - 1)) + 1, end);
+            if (PrepareCpuRead(page, next - page, source))
+            {
+                downloads.Add(new GuestSpan(page, next - page));
+            }
+
+            page = next;
+        }
+    }
+
     // Lock-free on the GPU queue thread; see GuestPageTracker.MayHaveGpuDirtyPages.
     public bool MayHaveGpuDirtyPages(ulong address, ulong size) => _tracker.MayHaveGpuDirtyPages(address, size);
 
@@ -274,6 +322,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public bool DownloadToCpu(ulong address, ulong size)
     {
         var tracked = _tracker.HasRegion(address, size);
+        MarkPendingDeviceWrites(address, size);
         var dirty = tracked && _tracker.HasGpuDirtyPages(address, size);
         var completed = tracked && (!dirty || ReadMemoryOrAwaitShutdown(address, size, isWrite: false,
             GuestMemoryProfile.ReadbackSource.StoreDownload));
@@ -532,6 +581,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             ConfirmProvisionalWrites(address, size);
         }
 
+        TrackGpuModifiedRange(address, size);
+        NoteHotWindowWrite(buffer, address, size);
+    }
+
+    // The GPU-modified range under its gate, the one part of TrackWrittenRange the command stream thread may run: a CPU
+    // readback publication marks tracker pages GPU-dirty (ValidateGpuDirtyOwnership requires their coverage) but cannot
+    // touch the render loop's provisional and eager-readback structures.
+    private void TrackGpuModifiedRange(ulong address, ulong size)
+    {
         if (!_gpuModifiedRanges.Contains(address, size))
         {
             using (WriteGpuModified())
@@ -541,8 +599,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             BumpGpuModifiedVersion();
         }
-
-        NoteHotWindowWrite(buffer, address, size);
     }
 
     // The image cache publishes an image's GPU-only contents into the buffer over the same bytes before a
@@ -943,9 +999,32 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal void NoteDeviceAddressWriter() => _faults.NoteDeviceAddressWriter();
 
+    // A device-address write scan is requested or in flight: until it completes, tracked pages may hold
+    // stores the guest bytes lack and the tracker's clean states are not trustworthy for a CPU read.
+    public bool HasUnpublishedDeviceWrites => _faults.HasUnpublishedWrites;
+
     private bool MayHaveUnpublishedDeviceWrite(ulong address, ulong size, BufferSnapshot? snapshot = null, bool recordedWriter = false) =>
         (recordedWriter || _faults.HasUnpublishedWrites) &&
         (snapshot?.Overlaps(address, size) ?? _registry.HasOverlap(address, size));
+
+    // A device-address store the newest write scan has not listed yet already sits in the buffer backing its page: a CPU
+    // read of the range treats its tracked pages as GPU-dirty, so the download publishes the stores instead of reading
+    // the stale bytes. Pages the CPU wrote more recently stay CPU-owned.
+    private void MarkPendingDeviceWrites(ulong address, ulong size)
+    {
+        if (!_faults.HasUnpublishedWrites || !_registry.HasOverlap(address, size))
+        {
+            return;
+        }
+
+        var gpuDirty = new List<GuestSpan>();
+        _tracker.MarkGpuDirtyUnlessCpuDirty(address, size, gpuDirty);
+
+        foreach (var span in gpuDirty)
+        {
+            TrackGpuModifiedRange(span.Address, span.Size);
+        }
+    }
 
     private bool CanCopyWordRangesOnHost(ulong destination, ulong size, ulong source, ulong sourceSize,
         BufferSnapshot? snapshot, bool recordedWriter, out ImageRegionInfo destinationRegion)

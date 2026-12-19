@@ -269,7 +269,9 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
             }
             else
                 QueueRead(harness, address);
-            Assert.Equal(schedule == "demand" ? 1 : 0, harness.Cache.MappedWindowsConsumed);
+            // An unpublished writer does not keep the read off the window: the read lists the writer's stores first
+            // (PrepareCpuRead), and the window holds the newest bytes once none of them lands on it.
+            Assert.Equal(schedule is "demand" or "unpublished writer" ? 1 : 0, harness.Cache.MappedWindowsConsumed);
             Assert.Equal(schedule == "overwrite" ? 3u : 2u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
         }
         finally
@@ -281,7 +283,8 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
 
     [Theory]
     [InlineData(false, 128u, false, true)]
-    [InlineData(true, 128u, false, false)]
+    // An unpublished writer's stores are listed before the read decides, so the read still takes the mapping.
+    [InlineData(true, 128u, false, true)]
     [InlineData(false, 256u, false, false)]
     [InlineData(false, 256u, true, true)]
     [InlineData(false, 260u, true, false)]
